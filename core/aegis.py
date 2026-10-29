@@ -485,6 +485,12 @@ class AegisSystem:
             logger.warning("[AEGIS] start() llamado con sistema ya activo")
             return
 
+        if self._enlil:
+            try:
+                await self._enlil.start()
+            except Exception as exc:
+                logger.warning("Bridge recovery unavailable: %s", type(exc).__name__)
+
         self._status = SystemStatus.STARTING
         logger.info(f"[AEGIS] ═══ ARRANQUE — {self._id} ═══")
 
@@ -543,6 +549,9 @@ class AegisSystem:
         """Detiene todas las capas ordenadamente."""
         if self._status == SystemStatus.OFFLINE:
             return
+
+        if self._enlil:
+            await self._enlil.close()
 
         self._status = SystemStatus.STOPPING
         logger.info(f"[AEGIS] ═══ PARADA — {self._id} ═══")

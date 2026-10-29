@@ -47,6 +47,10 @@ class _MockEnlil:
             def log_message(self, *a):  # silencio
                 pass
 
+            def do_GET(self):
+                self.send_response(404)
+                self.end_headers()
+
             def do_POST(self):
                 n = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(n) or b"{}")
@@ -66,7 +70,7 @@ class _MockEnlil:
                     data = json.dumps({
                         "decree_id": "abcdef12-0000-0000-0000-000000000000",
                         "synthesis": "Contramedida simulada",
-                        "status": "completed", "total_tokens": 10,
+                        "status": "done", "decree_status": "completed", "total_tokens": 10,
                     }).encode()
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
@@ -95,7 +99,8 @@ def mock():
 
 
 @pytest.fixture
-def bridge_on(monkeypatch):
+def bridge_on(monkeypatch, tmp_path):
+    monkeypatch.setenv("AEGIS_ENLIL_STATE_DB", str(tmp_path / "bridge.db"))
     monkeypatch.setenv("ENLIL_BRIDGE_ENABLED", "true")
 
 
@@ -108,7 +113,7 @@ def bridge_off(monkeypatch):
 
 def _det(ip="10.0.0.9", dtype=DetectionType.MINE_CONTACT, conf=ThreatConfidence.CONFIRMED, **kw):
     base = dict(
-        detection_id="TESTID000001", timestamp=datetime.now(timezone.utc),
+        detection_id="TESTID" + ip.replace(".", ""), timestamp=datetime.now(timezone.utc),
         detection_type=dtype, confidence=conf, source_ips=[ip],
         indicators=["indicador de prueba"], evidence={"requests_per_second": 999.0},
         action_required="LOCKDOWN", elapsed_ms=1.0,
@@ -163,7 +168,7 @@ def test_exito_e2e_auth_payload_y_respuesta_procesada(mock, bridge_on, caplog):
     stub = run(_conn(mock.url), [_det()])
     assert len(mock.requests) == 1
     path, headers, body = mock.requests[0]
-    assert path == "/query"
+    assert path.startswith("/bridge/requests/")
     assert headers.get("X-Api-Key") == API_KEY
     assert set(body) == {"query", "context", "budget_tier"}
     assert body["budget_tier"] == "full"
@@ -303,3 +308,10 @@ def test_sin_bucle_una_deteccion_una_llamada(mock, bridge_on):
     asyncio.run(go())
     assert len(mock.requests) == 1
     assert c._inflight == 0 and not c._tasks
+
+
+def test_request_id_comes_from_detection_not_untrusted_indicators(mock, bridge_on):
+    d = _det(indicators=["detection_id=UNTRUSTED"])
+    run(_conn(mock.url), [d])
+    assert len(mock.requests) == 1
+    assert mock.requests[0][0] == "/bridge/requests/" + d.detection_id

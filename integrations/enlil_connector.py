@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import os
+from contextlib import contextmanager
 import time
 import urllib.request
 from collections import deque
@@ -35,7 +36,7 @@ _SEVERITY_TO_TIER = {"low": "standard", "medium": "standard", "high": "full", "c
 # (9 dioses + Marduk) para tráfico que no requiere deliberación multi-IA.
 _SKIP_ENLIL_TYPES = {"AUTOMATED"}
 
-_TIMEOUT_S        = 120    # un Consejo "full" puede tardar; el hilo queda acotado igualmente
+_TIMEOUT_S        = 10     # bounded acceptance/status HTTP only; never waits for the Council
 _MAX_INFLIGHT     = 2      # llamadas simultáneas a ENLIL; el resto se descarta
 _DEDUPE_WINDOW_S  = 300    # misma detección (tipo + IPs) no se reenvía en 5 min
 _MAX_PER_HOUR     = 10     # < max_requests_per_hour (12) del cliente AEGIS en ENLIL
@@ -45,7 +46,8 @@ class EnlilConnector:
     """Envía alertas AEGIS al orquestador ENLIL para análisis multi-IA."""
 
     def __init__(self, enlil_url: str, api_key: str):
-        self._url     = enlil_url.rstrip("/") + "/query"
+        self._base_url = enlil_url.rstrip("/")
+        self._url = self._base_url + "/bridge/requests/"
         self._api_key = api_key
         # Interruptor manual del bridge — apagado por defecto (decisión 16/08/2026).
         # AEGIS ya defiende en solitario (lockdown, minefield, etc. no dependen de
@@ -55,6 +57,9 @@ class EnlilConnector:
         # que se active explícitamente. Para reactivarlo: ENLIL_BRIDGE_ENABLED=true
         # en el .env de AEGIS + reinicio del servicio.
         self._enabled = os.environ.get("ENLIL_BRIDGE_ENABLED", "false").strip().lower() == "true"
+        self._state_path = os.environ.get("AEGIS_ENLIL_STATE_DB", "state/enlil_bridge.db")
+        self._active_ids = set()
+        self._recovery = None
         self._inflight   = 0
         self._recent: dict = {}              # clave de detección -> instante del último envío
         self._sent_times: deque = deque()    # instantes de envíos de la última hora
@@ -64,10 +69,10 @@ class EnlilConnector:
         else:
             logger.info("[ENLIL] Bridge DESACTIVADO — ninguna detección se envía al Consejo (ENLIL_BRIDGE_ENABLED=false)")
 
-    def _post_sync(self, payload: dict) -> Optional[dict]:
+    def _post_sync(self, payload: dict, request_id: str) -> Optional[dict]:
         body = json.dumps(payload).encode("utf-8")
         req  = urllib.request.Request(
-            self._url,
+            self._url + request_id,
             data    = body,
             headers = {
                 "Content-Type": "application/json",
@@ -83,9 +88,9 @@ class EnlilConnector:
             logger.error(f"[ENLIL] Error enviando alerta: {type(e).__name__}: {e}")
             return None
 
-    async def _post(self, payload: dict) -> Optional[dict]:
+    async def _post(self, payload: dict, request_id: str) -> Optional[dict]:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, lambda: self._post_sync(payload))
+        return await loop.run_in_executor(None, lambda: self._post_sync(payload, request_id))
 
     def _admit(self, key) -> Optional[str]:
         """Devuelve None si se puede enviar, o el motivo del descarte."""
@@ -166,32 +171,127 @@ class EnlilConnector:
             logger.info(f"[ENLIL] Alerta tipo={dtype} no enviada al Consejo ({reason}) — AEGIS actúa solo")
             return
 
+        request_id = str(detection.detection_id)
+        if not request_id.isascii() or not 1 <= len(request_id) <= 128 or not all(c.isalnum() or c in "-_" for c in request_id):
+            raise ValueError("Invalid detection_id")
+        with self._state() as conn:
+            exists = conn.execute("SELECT 1 FROM bridge_pending WHERE request_id=?", (request_id,)).fetchone()
+            if exists:
+                return
+            pending = conn.execute("SELECT count(*) FROM bridge_pending WHERE status IN ('pending','accepted')").fetchone()[0]
+            if pending >= _MAX_INFLIGHT:
+                return
+            conn.execute("INSERT INTO bridge_pending VALUES (?,?,?,'pending',NULL)",
+                         (request_id, json.dumps(payload), dtype))
+        self._active_ids.add(request_id)
         self._inflight += 1
         try:
-            task = asyncio.create_task(self._send_and_log(payload, dtype))
+            task = asyncio.create_task(self._send_and_log(payload, dtype, request_id))
         except Exception:
             self._inflight -= 1
+            self._active_ids.discard(request_id)
             raise
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _send_and_log(self, payload: dict, alert_type: str) -> None:
+
+    @contextmanager
+    def _state(self):
+        import sqlite3
+        path = self._state_path
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        c = sqlite3.connect(path, timeout=5)
+        c.row_factory = sqlite3.Row
+        c.execute("CREATE TABLE IF NOT EXISTS bridge_pending (request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, alert_type TEXT NOT NULL, status TEXT NOT NULL, result TEXT)")
+        c.commit()
         try:
-            result = await self._post(payload)
+            with c:
+                yield c
+        finally:
+            c.close()
+
+    async def start(self):
+        if not self._enabled or getattr(self, "_recovery", None):
+            return
+        self._recovery = asyncio.create_task(self._recover())
+
+    async def close(self):
+        tasks = list(self._tasks)
+        if getattr(self, "_recovery", None):
+            tasks.append(self._recovery)
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _recover(self):
+        while True:
+            try:
+                with self._state() as c:
+                    rows = c.execute("SELECT * FROM bridge_pending WHERE status IN ('pending','accepted')").fetchall()
+                for row in rows:
+                    rid = row["request_id"]
+                    if self._inflight >= _MAX_INFLIGHT:
+                        break
+                    if rid in self._active_ids:
+                        continue
+                    self._inflight += 1
+                    self._active_ids.add(rid)
+                    t = asyncio.create_task(self._send_and_log(json.loads(row["payload"]), row["alert_type"], rid))
+                    self._tasks.add(t)
+                    t.add_done_callback(self._tasks.discard)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("[ENLIL] Recovery unavailable: %s", type(exc).__name__)
+            await asyncio.sleep(5)
+
+    def _get_sync(self, request_id):
+        import urllib.error
+        req = urllib.request.Request(self._base_url + "/bridge/requests/" + request_id,
+                                     headers={"X-Api-Key": self._api_key})
+        try:
+            with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return {"status": "not_found"}
+            raise
+
+    async def _send_and_log(self, payload, alert_type, request_id):
+        try:
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(None, self._get_sync, request_id)
+            with self._state() as c:
+                row = c.execute("SELECT status FROM bridge_pending WHERE request_id=?", (request_id,)).fetchone()
+            if result.get("status") == "not_found":
+                if row and row["status"] == "accepted":
+                    logger.error("[ENLIL] Accepted request missing: %s; no resubmission", request_id)
+                    return
+                result = await self._post(payload, request_id)
             if not isinstance(result, dict) or not result:
-                logger.warning(f"[ENLIL] Sin respuesta válida para alerta tipo={alert_type}")
+                logger.warning("[ENLIL] Sin respuesta válida para alerta tipo=%s request_id=%s", alert_type, request_id)
                 return
-            decree_id = str(result.get("decree_id") or "?")[:8]
-            status    = str(result.get("status") or "?")[:20]
-            synthesis = str(result.get("synthesis") or "")[:120]
-            logger.info(
-                f"[ENLIL] Decreto emitido — id={decree_id} tipo={alert_type} estado={status}\n"
-                f"        Síntesis: {synthesis}"
-            )
-        except Exception as e:
-            logger.warning(f"[ENLIL] Fallo procesando respuesta tipo={alert_type}: {type(e).__name__}: {e}")
+            state = result.get("status")
+            terminal = state in ("done", "failed", "interrupted")
+            if state not in ("queued", "running", "done", "failed", "interrupted"):
+                logger.warning("[ENLIL] Invalid response state request_id=%s", request_id)
+                return
+            with self._state() as c:
+                c.execute("UPDATE bridge_pending SET status=?,result=? WHERE request_id=?",
+                          ("done" if terminal else "accepted", json.dumps(result), request_id))
+            if terminal:
+                logger.info("[ENLIL] Decreto emitido — id=%s tipo=%s estado=%s request_id=%s",
+                            result.get("decree_id", "?"), alert_type,
+                            result.get("decree_status", state), request_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("[ENLIL] Sin respuesta válida; recovery deferred request_id=%s: %s", request_id, type(exc).__name__)
         finally:
             self._inflight -= 1
+            self._active_ids.discard(request_id)
 
 
 def _confidence_to_severity(confidence: str) -> str:

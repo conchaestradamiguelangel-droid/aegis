@@ -10,6 +10,10 @@ detecciones reales (CONFIRMED, COORDINATED) sí lo hacen.
 import asyncio
 import sys
 import os
+import tempfile
+import itertools
+_TEST_STATE = tempfile.TemporaryDirectory()
+_TEST_NEXT = itertools.count()
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -58,7 +62,15 @@ def _connector(bridge_enabled: bool) -> EnlilConnector:
     else:
         os.environ.pop("ENLIL_BRIDGE_ENABLED", None)
     try:
-        return EnlilConnector(enlil_url="http://127.0.0.1:9999", api_key="x")
+        old = os.environ.get("AEGIS_ENLIL_STATE_DB")
+        os.environ["AEGIS_ENLIL_STATE_DB"] = os.path.join(_TEST_STATE.name, str(next(_TEST_NEXT)) + ".db")
+        try:
+            c = EnlilConnector(enlil_url="http://127.0.0.1:9999", api_key="x")
+            c._get_sync = lambda rid: {"status": "not_found"}
+            return c
+        finally:
+            if old is None: os.environ.pop("AEGIS_ENLIL_STATE_DB", None)
+            else: os.environ["AEGIS_ENLIL_STATE_DB"] = old
     finally:
         os.environ.pop("ENLIL_BRIDGE_ENABLED", None)
 
@@ -68,7 +80,7 @@ async def t_bridge_apagado_por_defecto_ni_confirmed_llama():
     Consejo — ni siquiera CONFIRMED (señuelo tocado, la más grave)."""
     calls = []
     connector = _connector(bridge_enabled=False)
-    connector._post_sync = lambda payload: calls.append(payload) or None
+    connector._post_sync = lambda payload, request_id: calls.append(payload) or None
 
     detection = _make_detection(DetectionType.MINE_CONTACT, ThreatConfidence.CONFIRMED)
     await connector.on_threat_detected(detection)
@@ -81,7 +93,7 @@ async def t_bridge_apagado_coordinated_tampoco_llama():
     """Igual que arriba, para COORDINATED (campaña multi-IP)."""
     calls = []
     connector = _connector(bridge_enabled=False)
-    connector._post_sync = lambda payload: calls.append(payload) or None
+    connector._post_sync = lambda payload, request_id: calls.append(payload) or None
 
     detection = _make_detection(DetectionType.COORDINATED, ThreatConfidence.HIGH)
     await connector.on_threat_detected(detection)
@@ -95,7 +107,7 @@ async def t_bridge_encendido_automated_sigue_bloqueado():
     ruido rutinario independientemente del interruptor manual."""
     calls = []
     connector = _connector(bridge_enabled=True)
-    connector._post_sync = lambda payload: calls.append(payload) or None
+    connector._post_sync = lambda payload, request_id: calls.append(payload) or None
 
     detection = _make_detection(DetectionType.AUTOMATED, ThreatConfidence.HIGH)
     await connector.on_threat_detected(detection)
@@ -108,7 +120,7 @@ async def t_bridge_encendido_confirmed_si_llama():
     """Con ENLIL_BRIDGE_ENABLED=true, CONFIRMED sí consulta al Consejo con normalidad."""
     calls = []
     connector = _connector(bridge_enabled=True)
-    connector._post_sync = lambda payload: calls.append(payload) or {"decree_id": "abc", "synthesis": "ok"}
+    connector._post_sync = lambda payload, request_id: calls.append(payload) or {"request_id": "TESTID000001", "status": "queued", "decree_id": "abc"}
 
     detection = _make_detection(DetectionType.MINE_CONTACT, ThreatConfidence.CONFIRMED)
     await connector.on_threat_detected(detection)
@@ -122,7 +134,7 @@ async def t_bridge_encendido_coordinated_si_llama():
     """Con ENLIL_BRIDGE_ENABLED=true, COORDINATED sí consulta al Consejo con normalidad."""
     calls = []
     connector = _connector(bridge_enabled=True)
-    connector._post_sync = lambda payload: calls.append(payload) or {"decree_id": "abc", "synthesis": "ok"}
+    connector._post_sync = lambda payload, request_id: calls.append(payload) or {"request_id": "TESTID000001", "status": "queued", "decree_id": "abc"}
 
     detection = _make_detection(DetectionType.COORDINATED, ThreatConfidence.HIGH)
     await connector.on_threat_detected(detection)
