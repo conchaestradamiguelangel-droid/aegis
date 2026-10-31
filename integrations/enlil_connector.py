@@ -7,7 +7,7 @@ Garantías (el gasto lo controla EXCLUSIVAMENTE el Cost Guard de ENLIL; aquí
 solo hay límites de higiene para no saturar a AEGIS ni a ENLIL):
   - Interruptor ENLIL_BRIDGE_ENABLED (apagado por defecto).
   - Nunca propaga una excepción al camino de detección/lockdown.
-  - Timeout acotado, SIN reintentos (un fallo se registra y se descarta).
+  - HTTP acotado; 429 con espera persistente o pausa hasta verificación.
   - Como mucho _MAX_INFLIGHT llamadas simultáneas; si está lleno se descarta.
   - Misma detección (tipo + IPs) no se reenvía durante _DEDUPE_WINDOW_S.
   - Tope de _MAX_PER_HOUR llamadas/hora, por debajo del rate limit de ENLIL.
@@ -22,6 +22,10 @@ import os
 from contextlib import contextmanager
 import time
 import urllib.request
+import urllib.error
+import re
+import unicodedata
+from email.utils import parsedate_to_datetime
 from collections import deque
 from typing import Optional
 
@@ -40,6 +44,42 @@ _TIMEOUT_S        = 10     # bounded acceptance/status HTTP only; never waits fo
 _MAX_INFLIGHT     = 2      # llamadas simultáneas a ENLIL; el resto se descarta
 _DEDUPE_WINDOW_S  = 300    # misma detección (tipo + IPs) no se reenvía en 5 min
 _MAX_PER_HOUR     = 10     # < max_requests_per_hour (12) del cliente AEGIS en ENLIL
+
+
+class _BridgeRateLimit(Exception):
+    """Only sanitized policy metadata; never retain response bodies or keys."""
+    def __init__(self, reason, retry_after=None):
+        super().__init__(reason)
+        self.reason, self.retry_after = reason, retry_after
+
+
+def _rate_limit(exc):
+    try:
+        detail = json.loads(exc.read(8192)).get("detail", "")
+        detail = detail if isinstance(detail, str) else ""
+    except Exception:
+        detail = ""
+    detail = unicodedata.normalize("NFKD", detail).encode("ascii", "ignore").decode().lower()
+    if "budget mensual agotado" in detail or "limite mensual alcanzado" in detail:
+        return _BridgeRateLimit("monthly_quota")
+    header = exc.headers.get("Retry-After") if exc.headers else None
+    delay = None
+    if header:
+        try:
+            if re.fullmatch(r"[0-9]{1,12}", header.strip()):
+                delay = int(header.strip())
+            else:
+                date = parsedate_to_datetime(header)
+                if date.tzinfo is not None:
+                    delay = max(0, date.timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    if "limite de prueba alcanzado" in detail:
+        return _BridgeRateLimit("quota_unverified")
+    temporal = re.search(r"limite de [0-9]+ consultas/hora alcanzado", detail)
+    if temporal or delay is not None:
+        return _BridgeRateLimit("temporary_rate", delay)
+    return _BridgeRateLimit("quota_unverified")
 
 
 class EnlilConnector:
@@ -83,6 +123,11 @@ class EnlilConnector:
         try:
             with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:
                 return json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                raise _rate_limit(exc) from None
+            logger.error("[ENLIL] HTTP rejection: %s", exc.code)
+            return None
         except Exception as e:
             # str(e) de urllib no contiene cabeceras ni la API key.
             logger.error(f"[ENLIL] Error enviando alerta: {type(e).__name__}: {e}")
@@ -205,12 +250,44 @@ class EnlilConnector:
         c = sqlite3.connect(path, timeout=5)
         c.row_factory = sqlite3.Row
         c.execute("CREATE TABLE IF NOT EXISTS bridge_pending (request_id TEXT PRIMARY KEY, payload TEXT NOT NULL, alert_type TEXT NOT NULL, status TEXT NOT NULL, result TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS bridge_retry (request_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL, next_attempt REAL NOT NULL, paused_reason TEXT)")
         c.commit()
         try:
             with c:
                 yield c
         finally:
             c.close()
+
+    def _ready(self, request_id):
+        with self._state() as c:
+            row = c.execute("SELECT * FROM bridge_retry WHERE request_id=?", (request_id,)).fetchone()
+        return row is None or (row["paused_reason"] is None and row["next_attempt"] <= time.time())
+
+    def _defer_rate_limit(self, request_id, failure):
+        with self._state() as c:
+            old = c.execute("SELECT attempts FROM bridge_retry WHERE request_id=?", (request_id,)).fetchone()
+            attempts = (old[0] if old else 0) + 1
+            paused = failure.reason if failure.reason != "temporary_rate" else None
+            if paused is None and attempts >= 8:
+                paused = "retry_exhausted"
+            delay = max(min(60 * 2 ** min(attempts - 1, 6), 3600), failure.retry_after or 0)
+            c.execute("INSERT OR REPLACE INTO bridge_retry VALUES (?,?,?,?)",
+                      (request_id, attempts, time.time() + delay, paused))
+        logger.warning("[ENLIL] Request deferred id=%s policy=%s attempts=%s", request_id,
+                       paused or "temporary_rate", attempts)
+
+    def resume_after_quota_verified(self, request_id, *, verified=False):
+        """Explicit trusted confirmation of renewed quota; never infer it from a clock.
+
+        Caller must independently verify eligibility before passing verified=True.
+        Payload, request_id and pending/accepted state remain unchanged. Recovery
+        always looks up that same ID before considering a POST.
+        """
+        if verified is not True:
+            raise ValueError("Independent quota verification required")
+        with self._state() as c:
+            return c.execute("DELETE FROM bridge_retry WHERE request_id=? AND paused_reason IS NOT NULL",
+                             (request_id,)).rowcount == 1
 
     async def start(self):
         if not self._enabled or getattr(self, "_recovery", None):
@@ -234,7 +311,7 @@ class EnlilConnector:
                     rid = row["request_id"]
                     if self._inflight >= _MAX_INFLIGHT:
                         break
-                    if rid in self._active_ids:
+                    if rid in self._active_ids or not self._ready(rid):
                         continue
                     self._inflight += 1
                     self._active_ids.add(rid)
@@ -257,10 +334,14 @@ class EnlilConnector:
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 return {"status": "not_found"}
+            if exc.code == 429:
+                raise _rate_limit(exc) from None
             raise
 
     async def _send_and_log(self, payload, alert_type, request_id):
         try:
+            if not self._enabled or not self._ready(request_id):
+                return
             loop = asyncio.get_running_loop()
             result = await loop.run_in_executor(None, self._get_sync, request_id)
             with self._state() as c:
@@ -287,6 +368,8 @@ class EnlilConnector:
                             result.get("decree_status", state), request_id)
         except asyncio.CancelledError:
             raise
+        except _BridgeRateLimit as exc:
+            self._defer_rate_limit(request_id, exc)
         except Exception as exc:
             logger.warning("[ENLIL] Sin respuesta válida; recovery deferred request_id=%s: %s", request_id, type(exc).__name__)
         finally:

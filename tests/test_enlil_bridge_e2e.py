@@ -185,7 +185,10 @@ def test_enlil_4xx_5xx_aegis_sigue_sin_reintentos(mock, bridge_on, caplog, code)
     stub = run(_conn(mock.url), [_det()])
     assert len(mock.requests) == 1, "no debe haber reintentos"
     assert stub.lockdown.executed == 1
-    assert "Sin respuesta válida" in caplog.text
+    if code == 429:
+        assert "policy=quota_unverified" in caplog.text
+    else:
+        assert "Sin respuesta válida" in caplog.text
     assert API_KEY not in caplog.text
 
 
