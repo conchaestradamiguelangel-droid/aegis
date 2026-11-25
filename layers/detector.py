@@ -459,7 +459,7 @@ class ActiveAgent:
             indicators     = [
                 f"{len(active_ips)} IPs distintas activas en ventana de {window}s",
                 f"IPs: {list(active_ips)}",
-                f"Patrón: ataque distribuido coordinado",
+                "Coincidencia temporal entre perfiles; coordinación no corroborada",
             ],
             evidence       = {
                 "active_ips":    list(active_ips),
@@ -472,7 +472,7 @@ class ActiveAgent:
                     for ip in active_ips if ip in self._profiles
                 },
             },
-            action_required = "JUMP",
+            action_required = "ALERT",
             elapsed_ms      = (time.monotonic() - t0) * 1000,
         )
         await self._emit(detection)
@@ -584,7 +584,7 @@ class AegisDetector:
         self._callbacks_forensic:  list  = []   # → Capa 7
 
         # Deduplicación — evitar cascada de detecciones por el mismo evento
-        self._recent_detection_ips: dict  = {}   # ip → last_detection_time
+        self._recent_detection_ips: dict  = {}   # (ip, confianza, contención) → último evento
         self._DEDUP_WINDOW = 5.0   # segundos — una detección por IP cada 5s máximo
 
         self._event_semaphore = asyncio.Semaphore(500)
@@ -686,19 +686,23 @@ class AegisDetector:
     async def _handle_detection(self, detection: DetectionEvent):
         """
         Recibe detección de cualquier agente y la despacha a las capas correctas.
-        Deduplicación por tipo:
+        Deduplicación por IP, confianza y decisión de contención:
           - CONFIRMED (señuelo tocado): ventana corta 0.1s — casi nunca duplica
           - Resto: ventana normal 5s — evita cascadas de patrones
         """
         now    = time.monotonic()
         window = 0.1 if detection.confidence == ThreatConfidence.CONFIRMED else self._DEDUP_WINDOW
-        for ip in detection.source_ips:
-            last = self._recent_detection_ips.get((ip, detection.confidence), 0)
+        # Una alerta sin contención no debe silenciar evidencia posterior
+        # que sí solicite contención, aunque tenga la misma confianza e IP.
+        containment = detection.action_required in ("JUMP", "LOCKDOWN")
+        keys = [(ip, detection.confidence, containment) for ip in detection.source_ips]
+        for key in keys:
+            last = self._recent_detection_ips.get(key, 0)
             if now - last < window:
-                logger.debug(f"[DETECT] Deduplicando {detection.confidence} para IP {ip}")
+                logger.debug(f"[DETECT] Deduplicando {detection.confidence} para IP {key[0]}")
                 return
-        for ip in detection.source_ips:
-            self._recent_detection_ips[(ip, detection.confidence)] = now
+        for key in keys:
+            self._recent_detection_ips[key] = now
 
         self._detections.append(detection)
 
