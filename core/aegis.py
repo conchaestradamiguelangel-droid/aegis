@@ -609,6 +609,7 @@ class AegisSystem:
         # ── C3 → C4: Detector dispara cierre atómico ─────────────────────────
         self.detector.register_jump_callback(self._on_detection_jump)
         self.detector.register_lockdown_callback(self._on_detection_lockdown)
+        self.detector.register_alert_callback(self._on_detection_alert)
         self.detector.register_forensic_callback(self.forensic.on_detection_event)
 
         # ── C4 → C1: Lockdown dispara salto de gemelo ────────────────────────
@@ -669,6 +670,12 @@ class AegisSystem:
     async def _on_mine_for_learning(self, contact):
         """C2 → C8: señuelo tocado registra presión de capa."""
         self.learning.register_layer_pressure("capa_2")
+
+    async def _on_detection_alert(self, detection: DetectionEvent):
+        """Persist an observation for review and notify the configured operator."""
+        self._persistence.append_detection({**detection.to_dict(), "operator_status": "needs_review"})
+        if self._telegram:
+            await self._telegram.on_observation(detection)
 
     async def _on_detection_jump(self, detection: DetectionEvent):
         """

@@ -581,6 +581,7 @@ class AegisDetector:
         self._detections:          list  = []
         self._callbacks_jump:      list  = []   # → Capa 1
         self._callbacks_lockdown:  list  = []   # → Capa 4
+        self._callbacks_alert:     list  = []   # → operador, sin contención
         self._callbacks_forensic:  list  = []   # → Capa 7
 
         # Deduplicación — evitar cascada de detecciones por el mismo evento
@@ -628,6 +629,10 @@ class AegisDetector:
             cb: Async or sync callable that accepts a ``DetectionEvent``.
         """
         self._callbacks_forensic.append(cb)
+
+    def register_alert_callback(self, cb: Callable):
+        """Register a callback for every alert-only event, including repeated events."""
+        self._callbacks_alert.append(cb)
 
     # ── Puntos de entrada desde otras capas ──────────────────────────────────
 
@@ -692,6 +697,7 @@ class AegisDetector:
         """
         now    = time.monotonic()
         window = 0.1 if detection.confidence == ThreatConfidence.CONFIRMED else self._DEDUP_WINDOW
+        alert_only = detection.action_required == "ALERT"
         # Una alerta sin contención no debe silenciar evidencia posterior
         # que sí solicite contención, aunque tenga la misma confianza e IP.
         containment = detection.action_required in ("JUMP", "LOCKDOWN")
@@ -700,6 +706,8 @@ class AegisDetector:
             last = self._recent_detection_ips.get(key, 0)
             if now - last < window:
                 logger.debug(f"[DETECT] Deduplicando {detection.confidence} para IP {key[0]}")
+                if alert_only:
+                    await self._dispatch_alert(detection)
                 return
         for key in keys:
             self._recent_detection_ips[key] = now
@@ -714,6 +722,18 @@ class AegisDetector:
 
         # Siempre enviar a forense
         await self._dispatch_forensic(detection)
+        if alert_only:
+            await self._dispatch_alert(detection)
+
+    async def _dispatch_alert(self, detection: DetectionEvent):
+        for callback in self._callbacks_alert:
+            try:
+                if asyncio.iscoroutinefunction(callback):
+                    await callback(detection)
+                else:
+                    callback(detection)
+            except Exception as exc:
+                logger.error("[DETECT] Error en callback de alerta: %s", type(exc).__name__)
 
     async def _dispatch_jump(self, detection: DetectionEvent):
         """Dispara salto atómico en Capa 1."""

@@ -9,6 +9,7 @@ import urllib.request
 import json
 import time
 from dataclasses import dataclass
+from html import escape
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -24,12 +25,16 @@ class AlertConfig:
 class TelegramAlerter:
     """Envía alertas a Telegram cuando AEGIS detecta amenazas."""
 
+    _OBSERVATION_INTERVAL_S = 60.0
+
     def __init__(self, config: AlertConfig):
         self._cfg     = config
         self._api_url = f"https://api.telegram.org/bot{config.token}/sendMessage"
         # Canales independientes de rate limiting para no bloquear mensajes relacionados
         self._last_sent_detection: float = 0.0
         self._last_sent_result:    float = 0.0
+        self._last_sent_observation: float = 0.0
+        self._next_observation_at = 0.0
         self._last_sent_misc:      float = 0.0
         self._min_interval = 3.0
 
@@ -94,6 +99,23 @@ class TelegramAlerter:
         )
         await asyncio.get_event_loop().run_in_executor(
             None, lambda: self._send(text, channel="detection")
+        )
+
+    async def on_observation(self, detection) -> None:
+        """Notify once per minute without claiming containment or resolution."""
+        now = time.monotonic()
+        if not self._cfg.enabled or now < self._next_observation_at:
+            return
+        # Reserve the window before yielding, including on transport failure.
+        self._next_observation_at = now + self._OBSERVATION_INTERVAL_S
+        text = (
+            "<b>AEGIS — ALERTA OPERATIVA</b>\n"
+            f"Tipo: <code>{escape(detection.detection_type.value)}</code>\n"
+            f"ID: <code>{escape(detection.detection_id)}</code>\n"
+            "Estado: pendiente de revisión. Sin contención automática."
+        )
+        await asyncio.get_running_loop().run_in_executor(
+            None, lambda: self._send(text, channel="observation")
         )
 
     async def on_mine_contact(self, event: dict) -> None:
