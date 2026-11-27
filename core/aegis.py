@@ -54,6 +54,7 @@ from integrations.enlil_connector import EnlilConnector
 from core.persistence import CheckpointManager, AutoCheckpointer
 from core.coordinated_alert_log import CoordinatedAlertLog
 from core.observation_outbox import ObservationOutbox
+from core.observation_inbox import ObservationInbox
 from core.wal import WALManager
 
 logger = logging.getLogger("aegis.system")
@@ -445,16 +446,19 @@ class AegisSystem:
 
         # ── Alertas Telegram ──────────────────────────────────────────────────
         self._telegram: Optional[TelegramAlerter] = None
-        self._observation_outbox: Optional[ObservationOutbox] = None
         if telegram_token and telegram_chat_id:
             self._telegram = TelegramAlerter(AlertConfig(
                 token   = telegram_token,
                 chat_id = telegram_chat_id,
             ))
-            self._observation_outbox = ObservationOutbox(
-                self._persistence.logs_dir / "observation_outbox.sqlite3", self._telegram.deliver_observation,
-            )
             logger.info("[AEGIS] Alertas Telegram configuradas ✓")
+        self._observation_outbox = ObservationOutbox(
+            self._persistence.logs_dir / "observation_outbox.sqlite3",
+            self._telegram.deliver_observation if self._telegram else None,
+        )
+        self._observation_inbox = ObservationInbox(
+            self._coordinated_alerts, self._observation_outbox, notify=self._telegram is not None,
+        )
 
         # ── Integración ENLIL ─────────────────────────────────────────────────
         self._enlil: Optional[EnlilConnector] = None
@@ -531,10 +535,11 @@ class AegisSystem:
         self._auto_ckpt = AutoCheckpointer(
             self._persistence,
             self._snapshot_for_checkpoint,
-            post_checkpoint_fn=self._flush_checkpoint_logs,
+            post_checkpoint_fn=self._wal.flush,
         )
         await self._auto_ckpt.start()
-        if self._observation_outbox:
+        self._observation_inbox.start()
+        if self._telegram:
             self._observation_outbox.start()
         self._pending_checkpoint = self._persistence.load_latest_checkpoint()
         if self._pending_checkpoint:
@@ -594,9 +599,8 @@ class AegisSystem:
         except Exception as e:
             logger.warning(f"[AEGIS] Error en checkpoint final: {e}")
 
-        if self._observation_outbox:
-            await self._observation_outbox.close()
-        self._coordinated_alerts.close()
+        await self._observation_outbox.close()
+        await self._observation_inbox.close()
         self._status = SystemStatus.OFFLINE
         logger.info("[AEGIS] Sistema detenido")
 
@@ -683,18 +687,10 @@ class AegisSystem:
         """C2 → C8: señuelo tocado registra presión de capa."""
         self.learning.register_layer_pressure("capa_2")
 
-    def _flush_checkpoint_logs(self):
-        try:
-            self._wal.flush()
-        finally:
-            self._coordinated_alerts.flush()
-
     async def _on_detection_alert(self, detection: DetectionEvent):
         """Persist an observation for review and notify the configured operator."""
         if detection.detection_type == DetectionType.COORDINATED:
-            self._coordinated_alerts.observe(detection)
-            if self._observation_outbox:
-                await self._observation_outbox.submit(detection)
+            self._observation_inbox.offer(detection)
         else:
             self._persistence.append_detection({**detection.to_dict(), "operator_status": "needs_review"})
             if self._telegram:

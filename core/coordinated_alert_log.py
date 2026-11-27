@@ -123,9 +123,9 @@ class CoordinatedAlertLog:
             if value := self._text(indicator, 96):
                 yield "indicator", value
 
-    def observe(self, detection):
+    def observe(self, detection, *, observed_at=None):
         """Record an event. True means written to the OS; False means pending or failed."""
-        minute = self._minute()
+        minute = self._minute() if observed_at is None else int(observed_at // 60) * 60
         if minute > self._window:
             if not self.flush():
                 self.dropped_events += 1  # Do not attribute it to the wrong minute.

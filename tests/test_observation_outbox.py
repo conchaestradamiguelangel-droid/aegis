@@ -101,28 +101,33 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({row["state"] for row in self.rows()}, {"ACCEPTED_BY_PROVIDER"})
 
     async def test_distinct_groups_remain_and_repeats_include_a_counter(self):
-        with patch.object(self.outbox, "_add_counts", wraps=self.outbox._add_counts) as writes:
+        with patch.object(self.outbox, "_admit_batch", wraps=self.outbox._admit_batch) as writes:
             first = await self.outbox.submit(observation())
-            for _ in range(100):
-                self.assertEqual(await self.outbox.submit(observation("repeat")), first)
+            batch = [(observation("repeat"), 120)] * 50
+            for _ in range(2):
+                self.assertEqual(await self.outbox.submit_batch(batch), [first] * 50)
             second = await self.outbox.submit(observation("second", evidence=("independent fixture",)))
             self.now = 180
             await self.outbox.tick()
             self.now = 185
             await self.outbox.tick()
-            self.assertEqual(writes.call_count, 2)
+            self.assertEqual(writes.call_count, 4)
         self.assertNotEqual(first, second)
         delivered = {call.args[0]["id"]: (call.args[0]["sample"], call.args[0]["count"]) for call in self.send.await_args_list}
         self.assertEqual(delivered, {first: ("first", 101), second: ("second", 1)})
 
     async def test_persistence_failure_is_visible_and_no_send_occurs(self):
         with self.assertLogs("core.observation_outbox", "ERROR"):
-            with patch.object(self.outbox, "_put", side_effect=sqlite3.OperationalError("fixture")):
+            with patch.object(self.outbox, "_admit_batch", side_effect=sqlite3.OperationalError("fixture")):
                 self.assertIsNone(await self.outbox.submit(observation()))
+                self.assertEqual(self.outbox.pending_losses["db_failure"], 1)
         self.now = 180
         await self.outbox.tick()
         self.assertEqual(self.rows(), [])
         self.send.assert_not_awaited()
+        await self.outbox.submit_batch([])
+        with self.outbox._db() as db:
+            self.assertEqual(db.execute("SELECT count FROM losses WHERE reason='db_failure'").fetchone()[0], 1)
 
     async def test_failed_ack_commit_resumes_database_transition_without_resend(self):
         await self.outbox.submit(observation())
@@ -155,8 +160,12 @@ class OutboxTests(unittest.IsolatedAsyncioTestCase):
         first = await self.outbox.submit(observation())
         with self.assertLogs("core.observation_outbox", "ERROR") as errors:
             self.assertIsNone(await self.outbox.submit(observation("second", ("203.0.113.8",))))
-        self.assertIn("capacity reached", errors.output[0])
+        self.assertIn("outbox_full", errors.output[0])
         self.assertEqual([(row["id"], row["state"]) for row in self.rows()], [(first, "PENDING")])
+        self.assertEqual(await self.outbox.submit(observation()), first)
+        self.assertEqual(self.rows()[0]["count"], 2)
+        with self.outbox._db() as db:
+            self.assertEqual(db.execute("SELECT count FROM losses WHERE reason='outbox_full'").fetchone()[0], 1)
 
     async def test_clean_stop_allows_pending_provider_confirmation_to_commit(self):
         entered, release = asyncio.Event(), asyncio.Event()

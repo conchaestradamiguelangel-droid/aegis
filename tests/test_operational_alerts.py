@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from core.aegis import AegisSystem
 from core.coordinated_alert_log import CoordinatedAlertLog
 from core.observation_outbox import ObservationOutbox
+from core.observation_inbox import ObservationInbox
 from core.persistence import CheckpointManager
 from integrations import telegram_alerts
 from layers import detector
@@ -38,13 +39,14 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
         system._on_detection_jump = AsyncMock()
         system._on_detection_lockdown = AsyncMock()
         system._telegram = None
-        system._observation_outbox = None
         if notify:
             system._telegram = telegram_alerts.TelegramAlerter(telegram_alerts.AlertConfig("fixture", "fixture"))
             system._telegram.deliver_observation = AsyncMock(return_value=42)
-            system._observation_outbox = ObservationOutbox(system._persistence.logs_dir / "outbox.sqlite3",
-                                                          system._telegram.deliver_observation,
-                                                          clock=lambda: self.clock.now)
+        system._observation_outbox = ObservationOutbox(system._persistence.logs_dir / "outbox.sqlite3",
+                                                      system._telegram.deliver_observation if notify else None,
+                                                      clock=lambda: self.clock.now)
+        system._observation_inbox = ObservationInbox(system._coordinated_alerts, system._observation_outbox,
+                                                    notify=notify, clock=lambda: self.clock.now)
         system._connect_layers()
         self.block_ip = Mock()
         system.detector.register_jump_callback(self.block_ip)
@@ -61,6 +63,8 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
     async def event(self, at, ip, path):
         self.clock.now = 100.0 + at
         await self.system.detector.register_network_event(ip, 8080, path)
+        if self.system._observation_inbox.items:
+            await self.system._observation_inbox.drain_once()
 
     async def overlap(self, path="/health", start=0, sources=("192.0.2.10", "198.51.100.20")):
         first, second = sources

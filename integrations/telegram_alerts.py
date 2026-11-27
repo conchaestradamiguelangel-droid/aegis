@@ -123,11 +123,18 @@ class TelegramAlerter:
         """Return Telegram's message ID only for an explicitly accepted reply."""
         if not self._cfg.enabled:
             return None
+        origins = ", ".join(escape(ip) for ip in notice.get("origin_samples", [])[:5]) or "sin muestra"
+        total = notice.get("origin_total", 0)
+        qualifier = "" if notice.get("origins_complete") else "al menos "
+        references = ", ".join(escape(item) for item in notice.get("references", [])[:5]) or escape(notice["sample"])
+        retry = f"Reintento {notice['attempts']}; posible duplicado.\n" if notice.get("attempts", 1) > 1 else ""
         text = (
             "<b>AEGIS — ALERTA OPERATIVA COORDINATED</b>\n"
             f"Aviso: <code>{escape(notice['id'])}</code>\n"
-            f"Detección de muestra: <code>{escape(notice['sample'])}</code>\n"
+            f"Referencias: <code>{references}</code>\n"
+            f"IP de origen: <code>{origins}</code> (total: {qualifier}{total})\n"
             f"Observaciones agrupadas: {notice['count']}\n"
+            f"{retry}"
             "Estado: pendiente de revisión. Sin contención automática."
         )
         payload = json.dumps({"chat_id": self._cfg.chat_id, "text": text, "parse_mode": "HTML"}).encode("utf-8")
