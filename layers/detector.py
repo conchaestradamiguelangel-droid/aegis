@@ -22,14 +22,14 @@ SALIDAS:
 """
 
 import asyncio
-import hashlib
 import logging
 import secrets
 import time
-from collections import defaultdict, deque
-from dataclasses import dataclass, field, asdict
+from collections import OrderedDict, deque
+from dataclasses import dataclass, asdict, replace
 from datetime import datetime, timezone
 from enum import Enum
+from itertools import islice
 from typing import Optional, Callable
 
 logger = logging.getLogger("aegis.detector")
@@ -37,6 +37,51 @@ logger = logging.getLogger("aegis.detector")
 _MAX_PROFILES   = 5000   # máximo de IPs en memoria
 _PROFILE_TTL_S  = 3600   # TTL de perfil inactivo (1 hora)
 _EVICT_RATIO    = 0.2    # porcentaje a evictar cuando se llena
+_HISTORY_LIMIT = 256
+_HISTORY_TTL_S = 3600
+_PROFILE_EVIDENCE_LIMIT = 32  # Above both distinct-evidence decision thresholds (3).
+_DEDUP_LIMIT = 40_000
+_SAMPLE_ITEMS = 16
+_SAMPLE_CHARS = 256
+_SAMPLE_NODES = 96
+
+
+def _expire_history(entries, now):
+    while entries and now - entries[0][0] >= _HISTORY_TTL_S:
+        entries.popleft()
+
+
+def _history_sample(detection):
+    """Sample the local export only; defensive and forensic callbacks get the original."""
+    remaining = _SAMPLE_NODES
+
+    def sample(value, depth=0):
+        nonlocal remaining
+        remaining -= 1
+        if isinstance(value, str):
+            return value[:_SAMPLE_CHARS]
+        if value is None or isinstance(value, (int, float, bool)):
+            return value
+        if depth >= 4:
+            return None
+        if isinstance(value, dict):
+            result = {}
+            for key, item in islice(value.items(), _SAMPLE_ITEMS):
+                if remaining <= 0:
+                    break
+                result[str(key)[:_SAMPLE_CHARS]] = sample(item, depth + 1)
+            return result
+        if isinstance(value, (tuple, list)):
+            result = []
+            for item in islice(value, _SAMPLE_ITEMS):
+                if remaining <= 0:
+                    break
+                result.append(sample(item, depth + 1))
+            return result
+        return None
+
+    return replace(detection, source_ips=sample(detection.source_ips),
+                   indicators=sample(detection.indicators), evidence=sample(detection.evidence))
 
 
 # ─────────────────────────────────────────────
@@ -127,9 +172,11 @@ class IPProfile:
         self.last_seen = now
         self.request_times.append(now)
         self.total_events += 1
-        if detail:
+        # Saturating samples preserve >=3 for these rules, including slow
+        # exploration. Do not age out or rotate the first distinct witnesses.
+        if detail and len(self.paths_touched) < _PROFILE_EVIDENCE_LIMIT:
             self.paths_touched.add(detail)
-        if port:
+        if port and len(self.ports_touched) < _PROFILE_EVIDENCE_LIMIT:
             self.ports_touched.add(port)
 
     # Una "tasa" no se puede medir con un solo dato. Sin este mínimo, una IP
@@ -195,8 +242,8 @@ class PassiveAgent:
 
     def __init__(self, on_detection: Callable):
         self._on_detection = on_detection
-        self._contacts:    list  = []
-        self._contact_times: dict = defaultdict(list)  # ip → [timestamps]
+        self._contacts = deque(maxlen=_HISTORY_LIMIT)
+        self._total_contacts = 0
 
     async def on_mine_contact(self, contact) -> Optional[DetectionEvent]:
         """
@@ -206,8 +253,9 @@ class PassiveAgent:
         t0  = time.monotonic()
         ip  = contact.source_ip
 
-        self._contacts.append(contact)
-        self._contact_times[ip].append(t0)
+        _expire_history(self._contacts, t0)
+        self._contacts.append((t0, contact))
+        self._total_contacts += 1
 
         # Detección CONFIRMADA — señuelo tocado = intruso detectado
         detection = DetectionEvent(
@@ -244,7 +292,7 @@ class PassiveAgent:
         return detection
 
     def contacts_from_ip(self, ip: str) -> list:
-        """Return all mine-contact events originating from a specific IP.
+        """Return retained mine-contact events originating from a specific IP.
 
         Args:
             ip: Source IP address to filter contacts by.
@@ -252,7 +300,8 @@ class PassiveAgent:
         Returns:
             list: Contact records whose ``source_ip`` matches *ip*.
         """
-        return [c for c in self._contacts if c.source_ip == ip]
+        _expire_history(self._contacts, time.monotonic())
+        return [c for _, c in self._contacts if c.source_ip == ip]
 
     def total_contacts(self) -> int:
         """Return the total number of mine contacts recorded.
@@ -260,7 +309,7 @@ class PassiveAgent:
         Returns:
             int: Count of all mine-contact events across all IPs.
         """
-        return len(self._contacts)
+        return self._total_contacts
 
 
 # ─────────────────────────────────────────────
@@ -288,7 +337,7 @@ class ActiveAgent:
     def __init__(self, on_detection: Callable):
         self._on_detection  = on_detection
         self._profiles:     dict  = {}   # ip → IPProfile
-        self._detections:   list  = []
+        self._total_detections = 0
         self._event_times:  deque = deque(maxlen=1000)  # (timestamp, ip) globales
 
     def _get_profile(self, ip: str) -> IPProfile:
@@ -479,7 +528,7 @@ class ActiveAgent:
         return detection
 
     async def _emit(self, detection: DetectionEvent):
-        self._detections.append(detection)
+        self._total_detections += 1
         if detection.detection_type != DetectionType.COORDINATED or detection.action_required != "ALERT":
             logger.warning(
                 f"[DETECT.ACTIVO] ⚡ {detection.detection_type.value} — "
@@ -535,7 +584,7 @@ class ActiveAgent:
         Returns:
             int: Count of ``DetectionEvent`` objects generated.
         """
-        return len(self._detections)
+        return self._total_detections
 
     def active_ips(self) -> list:
         """Return all IP addresses currently tracked in behavioral profiles.
@@ -579,14 +628,16 @@ class AegisDetector:
         self._passive = PassiveAgent(on_detection=self._handle_detection)
         self._active  = ActiveAgent(on_detection=self._handle_detection)
 
-        self._detections:          list  = []
+        self._detections = deque(maxlen=_HISTORY_LIMIT)
+        self._total_detections = 0
         self._callbacks_jump:      list  = []   # → Capa 1
         self._callbacks_lockdown:  list  = []   # → Capa 4
         self._callbacks_alert:     list  = []   # → operador, sin contención
         self._callbacks_forensic:  list  = []   # → Capa 7
 
         # Deduplicación — evitar cascada de detecciones por el mismo evento
-        self._recent_detection_ips: dict  = {}   # (ip, confianza, contención) → último evento
+        self._recent_detection_ips = OrderedDict()  # (ip, confianza, contención) → último evento
+        self._dedup_overflow = 0
         self._DEDUP_WINDOW = 5.0   # segundos — una detección por IP cada 5s máximo
 
         self._event_semaphore = asyncio.Semaphore(500)
@@ -698,6 +749,7 @@ class AegisDetector:
         """
         now    = time.monotonic()
         window = 0.1 if detection.confidence == ThreatConfidence.CONFIRMED else self._DEDUP_WINDOW
+        self._expire_dedup(now)
         alert_only = detection.action_required == "ALERT"
         # Una alerta sin contención no debe silenciar evidencia posterior
         # que sí solicite contención, aunque tenga la misma confianza e IP.
@@ -711,9 +763,16 @@ class AegisDetector:
                     await self._dispatch_alert(detection)
                 return
         for key in keys:
-            self._recent_detection_ips[key] = now
+            if key in self._recent_detection_ips or len(self._recent_detection_ips) < _DEDUP_LIMIT:
+                self._recent_detection_ips[key] = now
+                self._recent_detection_ips.move_to_end(key)
+            else:
+                # Capacity pressure must not suppress new defensive evidence.
+                self._dedup_overflow += 1
 
-        self._detections.append(detection)
+        self._total_detections += 1
+        _expire_history(self._detections, now)
+        self._detections.append((now, _history_sample(detection)))
 
         # Despachar según acción requerida
         if detection.action_required == "JUMP":
@@ -725,6 +784,13 @@ class AegisDetector:
         await self._dispatch_forensic(detection)
         if alert_only:
             await self._dispatch_alert(detection)
+
+    def _expire_dedup(self, now):
+        entries = self._recent_detection_ips
+        # Keep the original per-event 0.1/5 s checks. Only remove keys that can
+        # no longer suppress any event, irrespective of their confidence.
+        while entries and now - next(iter(entries.values())) >= self._DEDUP_WINDOW:
+            entries.popitem(last=False)
 
     async def _dispatch_alert(self, detection: DetectionEvent):
         for callback in self._callbacks_alert:
@@ -777,11 +843,12 @@ class AegisDetector:
         Returns:
             int: Combined count of passive (mine) and active (pattern) detections.
         """
-        return len(self._detections)
+        return self._total_detections
 
     def get_detection_log(self) -> list:
-        """Historial completo de detecciones — para Capa 7."""
-        return [d.to_dict() for d in self._detections]
+        """Export the retained diagnostic samples; live forensic evidence is separate."""
+        _expire_history(self._detections, time.monotonic())
+        return [d.to_dict() for _, d in self._detections]
 
     def get_profile(self, ip: str) -> Optional[IPProfile]:
         """Perfil de comportamiento de una IP específica."""
@@ -824,4 +891,5 @@ class AegisDetector:
             "callbacks_lockdown":len(self._callbacks_lockdown),
             "callbacks_forensic":len(self._callbacks_forensic),
             "rate_limit":        self.get_rate_limit_stats(),
+            "dedup_overflow":    self._dedup_overflow,
         }
