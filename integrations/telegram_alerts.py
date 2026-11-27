@@ -6,6 +6,7 @@ Notificaciones en tiempo real de amenazas detectadas en producción.
 import asyncio
 import logging
 import urllib.request
+import urllib.error
 import json
 import time
 from dataclasses import dataclass
@@ -117,6 +118,37 @@ class TelegramAlerter:
         await asyncio.get_running_loop().run_in_executor(
             None, lambda: self._send(text, channel="observation")
         )
+
+    def _deliver_observation(self, notice) -> Optional[int]:
+        """Return Telegram's message ID only for an explicitly accepted reply."""
+        if not self._cfg.enabled:
+            return None
+        text = (
+            "<b>AEGIS — ALERTA OPERATIVA COORDINATED</b>\n"
+            f"Aviso: <code>{escape(notice['id'])}</code>\n"
+            f"Detección de muestra: <code>{escape(notice['sample'])}</code>\n"
+            f"Observaciones agrupadas: {notice['count']}\n"
+            "Estado: pendiente de revisión. Sin contención automática."
+        )
+        payload = json.dumps({"chat_id": self._cfg.chat_id, "text": text, "parse_mode": "HTML"}).encode("utf-8")
+        request = urllib.request.Request(self._api_url, data=payload, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                if response.status != 200:
+                    return None
+                raw = response.read(16385)
+                if len(raw) > 16384:
+                    return None
+                body = json.loads(raw)
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            logger.warning("[TELEGRAM] Aviso sin aceptación verificable: %s", type(exc).__name__)
+            return None
+        result = body.get("result") if isinstance(body, dict) and body.get("ok") is True else None
+        message_id = result.get("message_id") if isinstance(result, dict) else None
+        return message_id if type(message_id) is int and message_id > 0 else None
+
+    async def deliver_observation(self, notice) -> Optional[int]:
+        return await asyncio.get_running_loop().run_in_executor(None, self._deliver_observation, notice)
 
     async def on_mine_contact(self, event: dict) -> None:
         """Alerta cuando alguien toca un señuelo del campo de minas."""

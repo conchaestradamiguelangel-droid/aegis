@@ -53,6 +53,7 @@ from core.incident_reporter     import IncidentReporter
 from integrations.enlil_connector import EnlilConnector
 from core.persistence import CheckpointManager, AutoCheckpointer
 from core.coordinated_alert_log import CoordinatedAlertLog
+from core.observation_outbox import ObservationOutbox
 from core.wal import WALManager
 
 logger = logging.getLogger("aegis.system")
@@ -444,11 +445,15 @@ class AegisSystem:
 
         # ── Alertas Telegram ──────────────────────────────────────────────────
         self._telegram: Optional[TelegramAlerter] = None
+        self._observation_outbox: Optional[ObservationOutbox] = None
         if telegram_token and telegram_chat_id:
             self._telegram = TelegramAlerter(AlertConfig(
                 token   = telegram_token,
                 chat_id = telegram_chat_id,
             ))
+            self._observation_outbox = ObservationOutbox(
+                self._persistence.logs_dir / "observation_outbox.sqlite3", self._telegram.deliver_observation,
+            )
             logger.info("[AEGIS] Alertas Telegram configuradas ✓")
 
         # ── Integración ENLIL ─────────────────────────────────────────────────
@@ -529,6 +534,8 @@ class AegisSystem:
             post_checkpoint_fn=self._flush_checkpoint_logs,
         )
         await self._auto_ckpt.start()
+        if self._observation_outbox:
+            self._observation_outbox.start()
         self._pending_checkpoint = self._persistence.load_latest_checkpoint()
         if self._pending_checkpoint:
             logger.info(
@@ -587,6 +594,8 @@ class AegisSystem:
         except Exception as e:
             logger.warning(f"[AEGIS] Error en checkpoint final: {e}")
 
+        if self._observation_outbox:
+            await self._observation_outbox.close()
         self._coordinated_alerts.close()
         self._status = SystemStatus.OFFLINE
         logger.info("[AEGIS] Sistema detenido")
@@ -684,10 +693,12 @@ class AegisSystem:
         """Persist an observation for review and notify the configured operator."""
         if detection.detection_type == DetectionType.COORDINATED:
             self._coordinated_alerts.observe(detection)
+            if self._observation_outbox:
+                await self._observation_outbox.submit(detection)
         else:
             self._persistence.append_detection({**detection.to_dict(), "operator_status": "needs_review"})
-        if self._telegram:
-            await self._telegram.on_observation(detection)
+            if self._telegram:
+                await self._telegram.on_observation(detection)
 
     async def _on_detection_jump(self, detection: DetectionEvent):
         """

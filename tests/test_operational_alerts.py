@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from core.aegis import AegisSystem
 from core.coordinated_alert_log import CoordinatedAlertLog
+from core.observation_outbox import ObservationOutbox
 from core.persistence import CheckpointManager
 from integrations import telegram_alerts
 from layers import detector
@@ -37,9 +38,13 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
         system._on_detection_jump = AsyncMock()
         system._on_detection_lockdown = AsyncMock()
         system._telegram = None
+        system._observation_outbox = None
         if notify:
             system._telegram = telegram_alerts.TelegramAlerter(telegram_alerts.AlertConfig("fixture", "fixture"))
-            system._telegram._send = Mock(return_value=True)
+            system._telegram.deliver_observation = AsyncMock(return_value=42)
+            system._observation_outbox = ObservationOutbox(system._persistence.logs_dir / "outbox.sqlite3",
+                                                          system._telegram.deliver_observation,
+                                                          clock=lambda: self.clock.now)
         system._connect_layers()
         self.block_ip = Mock()
         system.detector.register_jump_callback(self.block_ip)
@@ -47,8 +52,8 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
         return system
 
     async def asyncSetUp(self):
-        async def inline(executor, fn):
-            return fn()
+        async def inline(executor, fn, *args):
+            return fn(*args)
 
         self.enterContext(patch.object(asyncio.get_running_loop(), "run_in_executor", side_effect=inline))
         self.enterContext(patch.object(telegram_alerts.urllib.request, "urlopen", side_effect=AssertionError("unexpected HTTP")))
@@ -57,9 +62,9 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
         self.clock.now = 100.0 + at
         await self.system.detector.register_network_event(ip, 8080, path)
 
-    async def overlap(self, path="/health", start=0):
-        for step, ip in ((0, "192.0.2.10"), (0.2, "198.51.100.20"),
-                         (0.8, "192.0.2.10"), (1.0, "198.51.100.20")):
+    async def overlap(self, path="/health", start=0, sources=("192.0.2.10", "198.51.100.20")):
+        first, second = sources
+        for step, ip in ((0, first), (0.2, second), (0.8, first), (1.0, second)):
             await self.event(start + step, ip, path)
 
     def records(self):
@@ -67,7 +72,7 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
         log = self.system._coordinated_alerts.path
         return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
 
-    def assert_observation_only(self):
+    async def assert_observation_only(self):
         self.system._on_detection_jump.assert_not_awaited()
         self.system._on_detection_lockdown.assert_not_awaited()
         self.system.lockdown.execute.assert_not_called()
@@ -81,21 +86,20 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry["count"], 1)
         self.assertEqual(sum("origin" in row for row in rows), 2)
         self.system.forensic.on_detection_event.assert_called_once()
-        self.system._telegram._send.assert_called_once()
-        args, kwargs = self.system._telegram._send.call_args
-        self.assertEqual(kwargs["channel"], "observation")
-        self.assertIn(rows[0]["sample"], args[0])
-        self.assertIn("pendiente de revisión", args[0])
-        self.assertIn("Sin contención automática", args[0])
+        self.system._telegram.deliver_observation.assert_not_awaited()
+        self.clock.now = 120.0
+        await self.system._observation_outbox.tick()
+        self.system._telegram.deliver_observation.assert_awaited_once()
+        self.assertEqual(rows[0]["sample"], self.system._telegram.deliver_observation.await_args.args[0]["sample"])
 
     async def test_benign_monitor_overlap_is_visible_without_containment(self):
         with self.assertNoLogs("aegis.detector", level="WARNING"):
             await self.overlap()
-        self.assert_observation_only()
+        await self.assert_observation_only()
 
     async def test_simulated_distributed_activity_is_visible_without_containment(self):
         await self.overlap(path="/fixture-target")
-        self.assert_observation_only()
+        await self.assert_observation_only()
 
     async def test_independent_detection_still_requests_containment(self):
         await self.overlap()
@@ -105,15 +109,29 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
         self.system._on_detection_lockdown.assert_awaited_once()
         self.assertEqual(self.system._on_detection_lockdown.await_args.args[0].detection_type.value, "RECON_PATTERN")
 
+    async def test_two_observed_incidents_in_same_minute_each_reach_outbox(self):
+        await self.overlap()
+        await self.overlap(start=6, sources=("203.0.113.1", "203.0.113.2"))
+        with self.system._observation_outbox._db() as db:
+            rows = db.execute("SELECT sample, state, count FROM notices").fetchall()
+        references = {row["sample"] for row in rows}
+        self.assertEqual(len(references), 2)
+        self.assertTrue(all(row["state"] == "PENDING" and row["count"] == 1 for row in rows))
+        self.assertEqual(references, {row["sample"] for row in self.records() if "sample" in row})
+        self.block_ip.assert_not_called()
+        self.system._enlil.on_threat_detected.assert_not_called()
+
     async def test_repeated_alerts_count_even_on_send_failure(self):
-        self.system._telegram._send.return_value = False
+        self.system._telegram.deliver_observation.return_value = None
         await self.overlap()
         await self.event(1.2, "198.51.100.20", "/health")
         await self.event(1.4, "198.51.100.20", "/health")
         self.assertEqual(self.records()[-1]["count"], 3)
-        self.system._telegram._send.assert_called_once()
+        self.clock.now = 120.0
+        await self.system._observation_outbox.tick()
+        self.system._telegram.deliver_observation.assert_awaited_once()
+        self.assertEqual(self.system._telegram.deliver_observation.await_args.args[0]["count"], 3)
         await self.overlap(start=61)
-        self.assertEqual(self.system._telegram._send.call_count, 2)
         self.assertEqual(len({row["window"] for row in self.records()}), 2)
 
     async def test_simulated_restart_keeps_records_without_notifier(self):
@@ -131,6 +149,8 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
             with patch.object(self.system._coordinated_alerts, "_write", side_effect=OSError("fixture failure")):
                 await self.overlap()
         self.assertEqual(self.system._coordinated_alerts.persisted_count, 0)
-        self.system._telegram._send.assert_called_once()
+        self.clock.now = 120.0
+        await self.system._observation_outbox.tick()
+        self.system._telegram.deliver_observation.assert_awaited_once()
         self.system._on_detection_jump.assert_not_awaited()
         self.system._on_detection_lockdown.assert_not_awaited()
