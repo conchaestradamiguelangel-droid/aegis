@@ -40,7 +40,7 @@ from core.lockdown  import AegisLockdown, LockdownTrigger
 
 from layers.shield    import AegisShield
 from layers.minefield import AegisMinefield
-from layers.detector  import AegisDetector, DetectionEvent
+from layers.detector  import AegisDetector, DetectionEvent, DetectionType
 from layers.amtd      import AegisAMTD
 from layers.bubble    import AegisBubble, InteractionType
 from layers.forensic  import AegisForensic
@@ -52,6 +52,7 @@ from integrations.syslog_forwarder import SyslogForwarder, SyslogConfig
 from core.incident_reporter     import IncidentReporter
 from integrations.enlil_connector import EnlilConnector
 from core.persistence import CheckpointManager, AutoCheckpointer
+from core.coordinated_alert_log import CoordinatedAlertLog
 from core.wal import WALManager
 
 logger = logging.getLogger("aegis.system")
@@ -423,6 +424,7 @@ class AegisSystem:
 
         # ── Persistencia — Hueco #7 ──────────────────────────────────────────
         self._persistence = CheckpointManager(state_dir=state_dir)
+        self._coordinated_alerts = CoordinatedAlertLog(self._persistence.logs_dir)
         self._wal = WALManager(wal_dir=self._persistence._state_dir / "wal")
 
         # ── Capa 7: Análisis forense ──────────────────────────────────────────
@@ -524,7 +526,7 @@ class AegisSystem:
         self._auto_ckpt = AutoCheckpointer(
             self._persistence,
             self._snapshot_for_checkpoint,
-            post_checkpoint_fn=self._wal.flush,
+            post_checkpoint_fn=self._flush_checkpoint_logs,
         )
         await self._auto_ckpt.start()
         self._pending_checkpoint = self._persistence.load_latest_checkpoint()
@@ -585,6 +587,7 @@ class AegisSystem:
         except Exception as e:
             logger.warning(f"[AEGIS] Error en checkpoint final: {e}")
 
+        self._coordinated_alerts.close()
         self._status = SystemStatus.OFFLINE
         logger.info("[AEGIS] Sistema detenido")
 
@@ -671,9 +674,18 @@ class AegisSystem:
         """C2 → C8: señuelo tocado registra presión de capa."""
         self.learning.register_layer_pressure("capa_2")
 
+    def _flush_checkpoint_logs(self):
+        try:
+            self._wal.flush()
+        finally:
+            self._coordinated_alerts.flush()
+
     async def _on_detection_alert(self, detection: DetectionEvent):
         """Persist an observation for review and notify the configured operator."""
-        self._persistence.append_detection({**detection.to_dict(), "operator_status": "needs_review"})
+        if detection.detection_type == DetectionType.COORDINATED:
+            self._coordinated_alerts.observe(detection)
+        else:
+            self._persistence.append_detection({**detection.to_dict(), "operator_status": "needs_review"})
         if self._telegram:
             await self._telegram.on_observation(detection)
 

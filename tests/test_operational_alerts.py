@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from core.aegis import AegisSystem
+from core.coordinated_alert_log import CoordinatedAlertLog
 from core.persistence import CheckpointManager
 from integrations import telegram_alerts
 from layers import detector
@@ -27,6 +28,8 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
         system = AegisSystem.__new__(AegisSystem)
         system.detector = detector.AegisDetector()
         system._persistence = CheckpointManager(self.state)
+        system._coordinated_alerts = CoordinatedAlertLog(system._persistence.logs_dir, clock=lambda: self.clock.now)
+        self.addCleanup(system._coordinated_alerts.close)
         system._webhook = system._syslog = None
         for name in ("minefield", "forensic", "shield", "lockdown", "amtd", "bubble", "learning", "twin", "surface"):
             setattr(system, name, Mock())
@@ -60,8 +63,9 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
             await self.event(start + step, ip, path)
 
     def records(self):
-        log = self.system._persistence.logs_dir / "detection_log.jsonl"
-        return [json.loads(line)["detection"] for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(self.system._coordinated_alerts.flush())
+        log = self.system._coordinated_alerts.path
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
 
     def assert_observation_only(self):
         self.system._on_detection_jump.assert_not_awaited()
@@ -70,21 +74,23 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
         self.system.bubble.open_session.assert_not_called()
         self.system._enlil.on_threat_detected.assert_not_called()
         self.block_ip.assert_not_called()
-        entry, = self.records()
-        self.assertEqual(entry["detection_type"], "COORDINATED")
-        self.assertEqual(entry["operator_status"], "needs_review")
-        self.assertEqual(entry["action_required"], "ALERT")
-        self.assertEqual(len(entry["evidence"]["active_ips"]), 2)
+        rows = self.records()
+        entry = rows[-1]
+        self.assertEqual(entry["type"], "COORDINATED")
+        self.assertEqual(entry["status"], "needs_review")
+        self.assertEqual(entry["count"], 1)
+        self.assertEqual(sum("origin" in row for row in rows), 2)
         self.system.forensic.on_detection_event.assert_called_once()
         self.system._telegram._send.assert_called_once()
         args, kwargs = self.system._telegram._send.call_args
         self.assertEqual(kwargs["channel"], "observation")
-        self.assertIn(entry["detection_id"], args[0])
+        self.assertIn(rows[0]["sample"], args[0])
         self.assertIn("pendiente de revisión", args[0])
         self.assertIn("Sin contención automática", args[0])
 
     async def test_benign_monitor_overlap_is_visible_without_containment(self):
-        await self.overlap()
+        with self.assertNoLogs("aegis.detector", level="WARNING"):
+            await self.overlap()
         self.assert_observation_only()
 
     async def test_simulated_distributed_activity_is_visible_without_containment(self):
@@ -104,17 +110,27 @@ class OperationalAlerts(unittest.IsolatedAsyncioTestCase):
         await self.overlap()
         await self.event(1.2, "198.51.100.20", "/health")
         await self.event(1.4, "198.51.100.20", "/health")
-        self.assertEqual(len(self.records()), 3)
+        self.assertEqual(self.records()[-1]["count"], 3)
         self.system._telegram._send.assert_called_once()
         await self.overlap(start=61)
         self.assertEqual(self.system._telegram._send.call_count, 2)
-        self.assertGreater(len(self.records()), 3)
+        self.assertEqual(len({row["window"] for row in self.records()}), 2)
 
     async def test_simulated_restart_keeps_records_without_notifier(self):
         await self.overlap()
         before = self.records()
+        self.assertTrue(self.system._coordinated_alerts.close())
         self.system = self.new_system(notify=False)
         self.assertEqual(self.records(), before)
         await self.overlap(start=10)
-        self.assertEqual(self.records()[:1], before)
-        self.assertEqual(len(self.records()), 2)
+        self.assertEqual(self.records()[:-1], before)
+        self.assertEqual(self.records()[-1]["count"], 2)
+
+    async def test_journal_failure_keeps_detector_and_operator_running(self):
+        with self.assertLogs("core.coordinated_alert_log", "ERROR"):
+            with patch.object(self.system._coordinated_alerts, "_write", side_effect=OSError("fixture failure")):
+                await self.overlap()
+        self.assertEqual(self.system._coordinated_alerts.persisted_count, 0)
+        self.system._telegram._send.assert_called_once()
+        self.system._on_detection_jump.assert_not_awaited()
+        self.system._on_detection_lockdown.assert_not_awaited()

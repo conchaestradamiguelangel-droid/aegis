@@ -480,14 +480,15 @@ class ActiveAgent:
 
     async def _emit(self, detection: DetectionEvent):
         self._detections.append(detection)
-        logger.warning(
-            f"[DETECT.ACTIVO] ⚡ {detection.detection_type.value} — "
-            f"id={detection.detection_id} "
-            f"confianza={detection.confidence.value} "
-            f"ips={detection.source_ips} "
-            f"acción={detection.action_required} "
-            f"elapsed={detection.elapsed_ms:.2f}ms"
-        )
+        if detection.detection_type != DetectionType.COORDINATED or detection.action_required != "ALERT":
+            logger.warning(
+                f"[DETECT.ACTIVO] ⚡ {detection.detection_type.value} — "
+                f"id={detection.detection_id} "
+                f"confianza={detection.confidence.value} "
+                f"ips={detection.source_ips} "
+                f"acción={detection.action_required} "
+                f"elapsed={detection.elapsed_ms:.2f}ms"
+            )
         await self._on_detection(detection)
 
     def _evict_old_profiles(self):
