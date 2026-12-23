@@ -22,6 +22,7 @@ SALIDAS:
 """
 
 import asyncio
+from contextvars import ContextVar
 import logging
 import secrets
 import time
@@ -641,6 +642,7 @@ class AegisDetector:
         self._DEDUP_WINDOW = 5.0   # segundos — una detección por IP cada 5s máximo
 
         self._event_semaphore = asyncio.Semaphore(500)
+        self._deferred_evidence = ContextVar("aegis_detector_evidence", default=None)
         self._total_events_discarded = 0
 
         logger.info(
@@ -713,16 +715,8 @@ class AegisDetector:
             probe_event: Shield probe event containing ``source_ip``,
                 ``target_port`` and related connection metadata.
         """
-        if self._event_semaphore.locked():
-            self._total_events_discarded += 1
-            return
-        async with self._event_semaphore:
-            await self._active.register_event(
-                ip=probe_event.source_ip,
-                port=probe_event.target_port,
-                path=str(probe_event.target_port),
-                source="shield"
-            )
+        await self._register_active_event(ip=probe_event.source_ip, port=probe_event.target_port,
+                                          path=str(probe_event.target_port), source="shield")
 
     async def register_network_event(self, ip: str, port: int, path: str = ""):
         """Register a raw network event from network-level monitoring.
@@ -732,11 +726,22 @@ class AegisDetector:
             port: Destination port that was contacted.
             path: Optional URL path or resource identifier.
         """
+        await self._register_active_event(ip=ip, port=port, path=path)
+
+    async def _register_active_event(self, **event):
         if self._event_semaphore.locked():
             self._total_events_discarded += 1
             return
-        async with self._event_semaphore:
-            await self._active.register_event(ip=ip, port=port, path=path)
+        evidence = []
+        token = self._deferred_evidence.set(evidence)
+        try:
+            async with self._event_semaphore:
+                await self._active.register_event(**event)
+        finally:
+            self._deferred_evidence.reset(token)
+        # Disk acknowledgement must not hold a detector admission slot.
+        for detection, alert_only in evidence:
+            await self._dispatch_evidence(detection, alert_only)
 
     # ── Dispatcher interno ────────────────────────────────────────────────────
 
@@ -780,7 +785,13 @@ class AegisDetector:
         elif detection.action_required == "LOCKDOWN":
             await self._dispatch_lockdown(detection)
 
-        # Siempre enviar a forense
+        deferred = self._deferred_evidence.get()
+        if deferred is not None:
+            deferred.append((detection, alert_only))
+        else:
+            await self._dispatch_evidence(detection, alert_only)
+
+    async def _dispatch_evidence(self, detection, alert_only):
         await self._dispatch_forensic(detection)
         if alert_only:
             await self._dispatch_alert(detection)

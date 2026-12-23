@@ -164,7 +164,8 @@ class IncidentReporter:
                     "techniques":    [self._attr(t, None, str(t)) for t in getattr(profile, "techniques", [])],
                     "intent":        self._attr(profile, "intent", "UNKNOWN"),
                     "total_events":  getattr(profile, "total_events", 0),
-                    "mine_contacts": len(getattr(profile, "mine_contacts", [])),
+                    "mine_contacts": getattr(profile, "mine_contact_count",
+                                             len(getattr(profile, "mine_contacts", []))),
                     "fingerprint":   getattr(profile, "fingerprint", ""),
                 }
 

@@ -25,6 +25,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import statistics
 import time
@@ -33,6 +34,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional, Callable
+from core.forensic_archive import EvidenceError, ForensicArchive
 from core.log_chain import append_entry as _chain_append
 
 logger = logging.getLogger("aegis.forensic")
@@ -100,6 +102,27 @@ class IntruderProfile:
 
     fingerprint:       str  = ""
     threat_assessment: dict = field(default_factory=dict)
+    mine_count: int = 0
+    bubble_count: int = 0
+    typed_mine_count: int = 0
+    _interval_count: int = 0
+    _interval_mean: float = 0.0
+    _interval_m2: float = 0.0
+    _archive_pending: int = 0
+    _archive_drained: Optional[asyncio.Event] = None
+
+    def interval_stats(self) -> tuple:
+        if self._interval_count:
+            count = self._interval_count
+            deviation = math.sqrt(max(0.0, self._interval_m2) / (count - 1)) if count > 1 else 0
+            return count, self._interval_mean, deviation
+        intervals = self.request_intervals_ms
+        return (len(intervals), statistics.mean(intervals) if intervals else 0,
+                statistics.stdev(intervals) if len(intervals) > 1 else 0)
+
+    @property
+    def mine_contact_count(self) -> int:
+        return max(self.mine_count, len(self.mine_contacts))
 
     def to_dict(self) -> dict:
         """
@@ -121,12 +144,11 @@ class IntruderProfile:
             "confidence":        round(self.confidence, 2),
             "total_events":      self.total_events,
             "unique_resources":  list(self.unique_resources),
-            "mean_interval_ms":  round(statistics.mean(self.request_intervals_ms), 2)
-                                 if self.request_intervals_ms else 0,
+            "mean_interval_ms":  round(self.interval_stats()[1], 2),
             "error_rate":        round(self.error_rate, 3),
             "fingerprint":       self.fingerprint,
-            "mine_contacts":     len(self.mine_contacts),
-            "bubble_interactions": len(self.bubble_interactions),
+            "mine_contacts":     self.mine_contact_count,
+            "bubble_interactions": max(self.bubble_count, len(self.bubble_interactions)),
             "threat_assessment": self.threat_assessment,
         }
 
@@ -162,12 +184,9 @@ class ActorClassifier:
                 float in [0.0, 1.0] indicating classification certainty.
                 Returns (ActorType.UNKNOWN, 0.0) if no interval data exists.
         """
-        intervals = profile.request_intervals_ms
-        if not intervals:
+        count, mean_ms, std_ms = profile.interval_stats()
+        if not count:
             return ActorType.UNKNOWN, 0.0
-
-        mean_ms = statistics.mean(intervals)
-        std_ms  = statistics.stdev(intervals) if len(intervals) > 1 else 0
 
         uniqueness = (
             len(profile.unique_resources) / profile.total_events
@@ -220,8 +239,6 @@ class TechniqueAnalyzer:
         techniques = set()
 
         resources  = list(profile.unique_resources)
-        contacts   = profile.mine_contacts
-        events     = profile.detection_events
 
         if len(resources) >= 3:
             techniques.add(AttackTechnique.RECONNAISSANCE)
@@ -231,8 +248,9 @@ class TechniqueAnalyzer:
                for r in resources):
             techniques.add(AttackTechnique.CREDENTIAL_STUFFING)
 
-        port_contacts = [c for c in contacts if hasattr(c, "mine_type")]
-        if len(port_contacts) >= 3:
+        typed_mines = max(profile.typed_mine_count,
+                          sum(hasattr(contact, "mine_type") for contact in profile.mine_contacts))
+        if typed_mines >= 3:
             techniques.add(AttackTechnique.ENUMERATION)
 
         exfil_indicators = ["database", "export", "backup", "dump", "query", "data"]
@@ -396,13 +414,13 @@ class ThreatScorer:
         else:
             d_tech = 0.10
 
-        n_resources = len(profile.unique_resources) + len(profile.mine_contacts)
+        n_resources = len(profile.unique_resources) + profile.mine_contact_count
         d_resources = self._threshold_score(n_resources, self.RESOURCE_THRESHOLDS)
 
         elapsed_s = (profile.last_seen - profile.first_seen).total_seconds()
         d_time    = self._threshold_score(elapsed_s, self.TIME_THRESHOLDS)
 
-        n_mines = len(profile.mine_contacts)
+        n_mines = profile.mine_contact_count
         if n_mines == 0:
             d_mines = 0.0
         elif n_mines == 1:
@@ -715,6 +733,8 @@ class AegisForensic:
         else:
             self._incidents_dir = Path("state/incidents")
             self._incidents_dir.mkdir(parents=True, exist_ok=True)
+        self.archive = ForensicArchive(self._incidents_dir / "evidence.sqlite3")
+        self.evidence_failures = 0
 
         logger.info("[AEGIS.Forensic] Capa 7 inicializada — motor forense listo")
 
@@ -784,6 +804,10 @@ class AegisForensic:
             IntruderProfile: The fully analyzed and closed profile, or None
                 if no active incident with the given ID exists.
         """
+        active = self._incidents.get(incident_id)
+        if active is not None and active._archive_pending:
+            logger.error("[FORENSIC] Closing requires async drain incident=%s", incident_id)
+            return None
         profile = self._incidents.pop(incident_id, None)
         if not profile:
             return None
@@ -835,6 +859,9 @@ class AegisForensic:
         profile = self._incidents.pop(incident_id, None)
         if not profile:
             return None
+        if profile._archive_pending:
+            profile._archive_drained = asyncio.Event()
+            await profile._archive_drained.wait()
 
         profile = self._engine.analyze(profile)
         self._closed[incident_id] = profile
@@ -878,6 +905,35 @@ class AegisForensic:
 
     # ── Callbacks de ingesta desde otras capas ────────────────────────────────
 
+    RECENT_PER_KIND = 32
+
+    async def _record(self, profile, kind, evidence, ingest):
+        profile._archive_pending += 1
+        try:
+            await self.archive.append(profile.incident_id, kind, evidence)
+            if kind == "mine_contacts":
+                profile.mine_count = profile.mine_contact_count + 1
+                profile.typed_mine_count += hasattr(evidence, "mine_type")
+            elif kind == "bubble_interactions":
+                profile.bubble_count = max(profile.bubble_count, len(profile.bubble_interactions)) + 1
+            ingest(profile, evidence)
+            records = getattr(profile, kind)
+            del records[:-self.RECENT_PER_KIND]
+            for interval in profile.request_intervals_ms:
+                profile._interval_count += 1
+                delta = interval - profile._interval_mean
+                profile._interval_mean += delta / profile._interval_count
+                profile._interval_m2 += delta * (interval - profile._interval_mean)
+            profile.request_intervals_ms.clear()
+        except EvidenceError as exc:
+            self.evidence_failures += 1
+            logger.error("[FORENSIC] Evidence not persisted incident=%s kind=%s: %s",
+                         profile.incident_id, kind, exc)
+        finally:
+            profile._archive_pending -= 1
+            if not profile._archive_pending and profile._archive_drained is not None:
+                profile._archive_drained.set()
+
     async def on_mine_contact(self, contact) -> None:
         """
         Receives a honeypot contact event from Layer 2 (minefield).
@@ -891,7 +947,7 @@ class AegisForensic:
         """
         ip      = getattr(contact, "source_ip", "unknown")
         profile = self._find_or_create_incident([ip])
-        self._engine.ingest_mine_contact(profile, contact)
+        await self._record(profile, "mine_contacts", contact, self._engine.ingest_mine_contact)
 
     async def on_detection_event(self, event) -> None:
         """
@@ -906,7 +962,7 @@ class AegisForensic:
         """
         ips     = getattr(event, "source_ips", ["unknown"])
         profile = self._find_or_create_incident(ips)
-        self._engine.ingest_detection_event(profile, event)
+        await self._record(profile, "detection_events", event, self._engine.ingest_detection_event)
 
     async def on_bubble_interaction(self, interaction) -> None:
         """
@@ -922,7 +978,7 @@ class AegisForensic:
         if not self._incidents:
             return
         profile = list(self._incidents.values())[-1]
-        self._engine.ingest_bubble_interaction(profile, interaction)
+        await self._record(profile, "bubble_interactions", interaction, self._engine.ingest_bubble_interaction)
 
     async def on_lockdown_snapshot(self, snapshot: dict) -> None:
         """
@@ -938,7 +994,7 @@ class AegisForensic:
         if not self._incidents:
             return
         profile = list(self._incidents.values())[-1]
-        self._engine.ingest_lockdown_snapshot(profile, snapshot)
+        await self._record(profile, "lockdown_snapshots", snapshot, self._engine.ingest_lockdown_snapshot)
 
     def _find_or_create_incident(self, ips: list) -> IntruderProfile:
         """Busca incidente activo para las IPs dadas o crea uno nuevo."""
@@ -1056,4 +1112,5 @@ class AegisForensic:
             "closed_incidents":  self.closed_incidents(),
             "total_incidents":   self.active_incidents() + self.closed_incidents(),
             "incidents_on_disk": len(list(self._incidents_dir.glob("*.jsonl"))),
+            "evidence_failures": self.evidence_failures,
         }
