@@ -317,7 +317,7 @@ async def main():
     print_status(aegis)
 
     if DAEMON_MODE:
-        await daemon_loop(aegis, interval_s=60)
+        await daemon_loop(aegis, interval_s=3600)
     else:
         monitor_task = asyncio.create_task(
             status_monitor(aegis, interval_s=60)
