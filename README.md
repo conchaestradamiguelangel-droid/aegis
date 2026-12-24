@@ -11,7 +11,8 @@ Automated scanners and attack agents go looking for `/.env`, `/.git/config` or `
 None of your real users ever will. **AEGIS** is a small reverse proxy that answers those requests
 with bait, bans whoever took it, and notices if the fake credential ever comes back.
 
-- **Decoys** on paths no legitimate visitor asks for: the first hit bans the IP.
+- **Decoys** on paths no legitimate visitor asks for (`/.env`, `/.git/config`...): the first hit bans
+  the IP. PHP, ASP, JSP and WordPress paths only count when your own app answers 404 to them.
 - **Bait credential**, random per installation: `.env` and VCS decoys hand it out. If anyone
   sends it back, from any IP, you know it was stolen from the decoy.
 - **A few high-precision signatures** (SQLi, XSS, traversal, command injection, Log4Shell, SSRF).
@@ -71,6 +72,7 @@ RestartSec=5
 |---|---|---|
 | `AEGIS_TARGET` | Web service to protect (same as `--target`) | none |
 | `AEGIS_GUARD_MODE` | `block`, `monitor` (log only) or `off` | `block` |
+| `AEGIS_MAX_BODY_MB` | Largest request body accepted (held in memory) | `16` |
 | `AEGIS_ALLOW_IPS` | IP addresses (exact, comma separated) that are never inspected or banned | none |
 | `AEGIS_TRUSTED_PROXIES` | Proxies whose `X-Forwarded-For` is believed | none |
 | `AEGIS_SITES` | Extra sites on local ports, `8090=http://127.0.0.1:8480,...` | none |
@@ -100,8 +102,9 @@ the same address.
   before forwarding.
 - **Not post-quantum protection of your traffic** (see below).
 
-No third party has audited it, and we do not yet publish a detection or false-positive benchmark.
-That is the next thing on the [roadmap](ROADMAP.md).
+No third party has audited it. There is a reproducible [benchmark](bench/README.md): on third-party
+request sets the signatures stop only **16% of attack payloads**, and reject 0.08% of real requests.
+Use it for the decoys, not as your injection filter.
 
 ---
 

@@ -38,7 +38,7 @@ Open for contributors:
 
 ## Next — prove it
 
-- [ ] Public, reproducible benchmark: attack and benign traffic, detection, false positives, latency
+- [x] Public, reproducible benchmark: attack and benign traffic, detection, false positives, latency
 - [ ] Decoy sets that vary per installation
 - [ ] Decoy hits signed with ML-DSA-87 so a third party can verify them
 - [ ] Wire in or remove the four unused modules

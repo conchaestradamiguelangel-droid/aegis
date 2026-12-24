@@ -83,17 +83,19 @@ def test_canary_survives_restart_and_is_private(tmp_path):
     assert os.name == "nt" or os.stat(path).st_mode & 0o777 == 0o600
 
 
-def _run(scenario, **proxy_kwargs):
+def _run(scenario, exists=lambda path: True, **proxy_kwargs):
     async def main():
         seen = []
 
         async def upstream(request):
             seen.append(request.raw_path)
-            return web.Response(text="ok")
+            return web.Response(text="ok", status=200 if exists(request.path) else 404)
 
         app = web.Application()
         app.router.add_route("*", "/{p:.*}", upstream)
-        runner = web.AppRunner(app, access_log=None)
+        # the app behind accepts big headers and bodies: only the proxy's limits are under test
+        app._client_max_size = 64 * 1024 * 1024
+        runner = web.AppRunner(app, access_log=None, max_field_size=65536)
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
@@ -130,6 +132,52 @@ def test_first_decoy_hit_bans_and_never_reaches_service():
         assert blocked("203.0.113.7") and seen == []
         assert (await hit("/mace/"))[0] == 403
         assert (await hit("/mace/", ip="198.51.100.2"))[0] == 200
+    _run(scenario)
+
+
+@pytest.mark.parametrize("path", ["/index.php", "/search.asp", "/wp-content/themes/a/style.css",
+                                  "/wp-admin/admin-ajax.php"])
+def test_site_built_with_that_technology_is_not_banned(path):
+    async def scenario(hit, blocked, seen):
+        assert (await hit(path))[0] == 200
+        assert seen == [path] and not blocked("203.0.113.7")
+    _run(scenario)
+
+
+def test_stack_decoy_bans_when_the_app_does_not_have_it():
+    async def scenario(hit, blocked, seen):
+        assert (await hit("/wp-login.php"))[0] == 404
+        assert blocked("203.0.113.7")
+        assert (await hit("/"))[0] == 403
+    _run(scenario, exists=lambda path: path == "/")
+
+
+def test_stale_link_on_a_php_site_is_tolerated():
+    async def scenario(hit, blocked, seen):
+        await hit("/index.php")
+        await hit("/old-page.php")
+        assert not blocked("203.0.113.7")
+    _run(scenario, exists=lambda path: path == "/index.php")
+
+
+def test_attack_against_a_real_php_page_is_still_rejected():
+    async def scenario(hit, blocked, seen):
+        assert (await hit("/index.php?q=%3Cscript%3E"))[0] == 403
+        assert seen == []
+    _run(scenario)
+
+
+def test_large_cookies_are_accepted():
+    async def scenario(hit, blocked, seen):
+        status, _ = await hit("/", headers={"Cookie": "a=" + "x" * 16000})
+        assert status == 200
+    _run(scenario)
+
+
+def test_upload_of_a_few_megabytes_is_accepted():
+    async def scenario(hit, blocked, seen):
+        status, _ = await hit("/upload", method="POST", data=b"x" * (3 * 1024 * 1024))
+        assert status == 200
     _run(scenario)
 
 

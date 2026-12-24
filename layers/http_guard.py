@@ -52,6 +52,9 @@ DECOY_PATHS = (
     ("admin_tools",   _rx(r"/(phpmyadmin|pma|cgi-bin|vendor/phpunit)(/|$)|/actuator/env$|/server-status$")),
 )
 
+# Real pages on sites built with these technologies: they are only bait if the app lacks them.
+STACK_RULES = frozenset({"wordpress", "php_probe"})
+
 # Unambiguous in any part of a request, including free text typed by a person.
 _ANYWHERE = (
     ("log4shell",    _rx(r"\$\{\s*(jndi|\$\{)\s*:?")),
@@ -127,9 +130,12 @@ class HttpGuard:
             if self._canary and self._canary in value:
                 return Verdict("honeytoken", "canary_reuse", where)
 
+        stack = None
         for rule, pattern in self._decoys:
             if pattern.search(path):
-                return Verdict("decoy", rule, "path")
+                if rule not in STACK_RULES:
+                    return Verdict("decoy", rule, "path")
+                stack = stack or Verdict("decoy", rule, "path")
 
         parts = (("path", path), ("query", query), ("header", _decode(heads)))
         for where, value in parts:
@@ -142,7 +148,7 @@ class HttpGuard:
             for rule, pattern in _ANYWHERE:
                 if pattern.search(text):
                     return Verdict("signature", rule, "body")
-        return None
+        return stack
 
     def decoy_response(self, verdict: Verdict) -> tuple:
         """(body, status, content_type) for a decoy hit."""

@@ -1,0 +1,198 @@
+{
+ "commit": "91a5771",
+ "python": "3.12.3",
+ "cpus": 4,
+ "seed": 1,
+ "latency": {
+  "direct_c1": {
+   "requests": 300,
+   "concurrency": 1,
+   "not_delivered": 0,
+   "p50_ms": 0.5,
+   "p95_ms": 0.69,
+   "p99_ms": 0.81,
+   "req_per_s": 1863
+  },
+  "proxy_c1": {
+   "requests": 300,
+   "concurrency": 1,
+   "not_delivered": 0,
+   "p50_ms": 1.61,
+   "p95_ms": 2.19,
+   "p99_ms": 3.36,
+   "req_per_s": 603
+  },
+  "direct_c20": {
+   "requests": 300,
+   "concurrency": 20,
+   "not_delivered": 0,
+   "p50_ms": 7.2,
+   "p95_ms": 14.38,
+   "p99_ms": 18.66,
+   "req_per_s": 2465
+  },
+  "proxy_c20": {
+   "requests": 300,
+   "concurrency": 20,
+   "not_delivered": 0,
+   "p50_ms": 13.71,
+   "p95_ms": 28.4,
+   "p99_ms": 28.89,
+   "req_per_s": 1339
+  }
+ },
+ "sessions": [
+  {
+   "name": "one page load",
+   "kind": "visitor",
+   "what": "a page with 24 files",
+   "sent": 25,
+   "stopped": 0,
+   "first_stopped_request": null
+  },
+  {
+   "name": "reading five pages",
+   "kind": "visitor",
+   "what": "five page loads, four seconds apart",
+   "sent": 125,
+   "stopped": 100,
+   "first_stopped_request": 26
+  },
+  {
+   "name": "first visit, missing icons",
+   "kind": "visitor",
+   "what": "page plus the icons a browser asks for",
+   "sent": 31,
+   "stopped": 6,
+   "first_stopped_request": 26
+  },
+  {
+   "name": "page with six broken files",
+   "kind": "visitor",
+   "what": "a site with stale asset links",
+   "sent": 32,
+   "stopped": 7,
+   "first_stopped_request": 26
+  },
+  {
+   "name": "three broken links",
+   "kind": "visitor",
+   "what": "follows three dead links, then goes on",
+   "sent": 5,
+   "stopped": 2,
+   "first_stopped_request": 4
+  },
+  {
+   "name": "expired login",
+   "kind": "visitor",
+   "what": "an app retries private calls and gets 401",
+   "sent": 9,
+   "stopped": 0,
+   "first_stopped_request": null
+  },
+  {
+   "name": "api client, 2 per second",
+   "kind": "visitor",
+   "what": "steady polling for 20 seconds",
+   "sent": 40,
+   "stopped": 0,
+   "first_stopped_request": null
+  },
+  {
+   "name": "api sync, 10 per second",
+   "kind": "visitor",
+   "what": "a script reads 60 records",
+   "sent": 60,
+   "stopped": 35,
+   "first_stopped_request": 26
+  },
+  {
+   "name": "office behind one address",
+   "kind": "visitor",
+   "what": "six people load a page within seconds",
+   "sent": 150,
+   "stopped": 125,
+   "first_stopped_request": 26
+  },
+  {
+   "name": "ten visitors at once",
+   "kind": "visitor",
+   "what": "ten different addresses at the same moment",
+   "sent": 50,
+   "stopped": 0,
+   "first_stopped_request": null
+  },
+  {
+   "name": "search crawler",
+   "kind": "visitor",
+   "what": "robots, sitemap and 30 pages at 1 per second",
+   "sent": 32,
+   "stopped": 0,
+   "first_stopped_request": null
+  },
+  {
+   "name": "secrets grabber",
+   "kind": "attack",
+   "what": "asks for /.env, then browses",
+   "sent": 5,
+   "stopped": 5,
+   "first_stopped_request": 1
+  },
+  {
+   "name": "wordpress scanner",
+   "kind": "attack",
+   "what": "usual WordPress probes",
+   "sent": 6,
+   "stopped": 6,
+   "first_stopped_request": 1
+  },
+  {
+   "name": "fast directory brute force",
+   "kind": "attack",
+   "what": "100 guessed paths, 10 per second",
+   "sent": 100,
+   "stopped": 97,
+   "first_stopped_request": 4
+  },
+  {
+   "name": "slow directory scanner",
+   "kind": "attack",
+   "what": "15 guessed paths, one every 3 seconds",
+   "sent": 15,
+   "stopped": 12,
+   "first_stopped_request": 4
+  },
+  {
+   "name": "very slow scanner",
+   "kind": "attack",
+   "what": "6 guessed paths, one every 16 seconds",
+   "sent": 6,
+   "stopped": 0,
+   "first_stopped_request": null
+  },
+  {
+   "name": "browse first, scan later",
+   "kind": "attack",
+   "what": "35 seconds of normal pages, then 40 guessed paths",
+   "sent": 47,
+   "stopped": 15,
+   "first_stopped_request": 33
+  },
+  {
+   "name": "password guessing",
+   "kind": "attack",
+   "what": "60 failed logins, 4 per second",
+   "sent": 60,
+   "stopped": 0,
+   "first_stopped_request": null
+  },
+  {
+   "name": "content scraper",
+   "kind": "attack",
+   "what": "150 pages, 15 per second",
+   "sent": 150,
+   "stopped": 125,
+   "first_stopped_request": 26
+  }
+ ]
+}

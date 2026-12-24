@@ -32,7 +32,14 @@ from aiohttp import web
 from multidict import CIMultiDict
 from yarl import URL
 
+from layers.http_guard import STACK_RULES
+
 logger = logging.getLogger("aegis.mace.proxy")
+
+# Cabeceras grandes (cookies): con el límite de 8 KB de aiohttp se rechazaban visitas reales
+_MAX_HEADER = 32768
+# El cuerpo se lee entero en memoria; 1 MB (lo de aiohttp) rechazaba subidas normales
+_MAX_BODY = int(os.environ.get("AEGIS_MAX_BODY_MB", "16")) * 1024 * 1024
 
 # IPs que nunca se bloquean — el watchdog usa 127.0.0.1 para health checks
 # Nunca se bloquean ni se analizan: loopback y las IPs de AEGIS_ALLOW_IPS
@@ -344,6 +351,7 @@ class MaceProxy:
         self._on_guard    = on_guard       # async (ip, verdict, method, path)
         self._guard_mode  = (guard_mode or os.environ.get("AEGIS_GUARD_MODE", "block")).lower()
         self._guard_hits: dict = {}
+        self._served_stacks: set = set()  # reglas que la web atiende de verdad
         self._timeout     = aiohttp.ClientTimeout(total=timeout_s)
         self._stats       = ProxyStats()
 
@@ -378,12 +386,14 @@ class MaceProxy:
         """Inicia el proxy. No bloquea — retorna tras el bind."""
         self._session = aiohttp.ClientSession(
             timeout=self._timeout, auto_decompress=False,
+            max_line_size=_MAX_HEADER, max_field_size=_MAX_HEADER,
             cookie_jar=aiohttp.DummyCookieJar())
 
-        app = web.Application()
+        app = web.Application(client_max_size=_MAX_BODY)
         app.router.add_route("*", "/{path_info:.*}", self._handle)
 
-        self._runner = web.AppRunner(app, access_log=None)
+        self._runner = web.AppRunner(app, access_log=None, max_line_size=_MAX_HEADER,
+                                     max_field_size=_MAX_HEADER)
         await self._runner.setup()
 
         self._site = web.TCPSite(
@@ -484,10 +494,15 @@ class MaceProxy:
             return web.Response(status=400)
 
         # 1b. Inspección en línea: señuelos, señuelo robado y firmas de ataque
+        stack = None  # señuelo que depende de la tecnología: decide la respuesta de la web
         if self._guard and self._guard_mode != "off":
-            rejected = await self._apply_guard(request, client_ip)
-            if rejected is not None:
-                return rejected
+            verdict = await self._inspect_request(request, client_ip)
+            if verdict is not None and verdict.kind == "decoy" and verdict.rule in STACK_RULES:
+                stack = verdict
+            elif verdict is not None:
+                rejected = await self._apply_guard(request, client_ip, verdict)
+                if rejected is not None:
+                    return rejected
 
         # 2. Inspección en background — fire-and-forget, sin latencia añadida
         watched = client_ip not in LOOPBACK_WHITELIST
@@ -498,21 +513,26 @@ class MaceProxy:
 
         # 3. Reenviar a MACE
         response = await self._forward(request, client_ip)
+        if stack is not None:
+            if response.status < 400:
+                self._served_stacks.add(stack.rule)  # la web sí usa esa tecnología
+            elif response.status == 404 and stack.rule not in self._served_stacks:
+                await self._apply_guard(request, client_ip, stack)  # pidió algo que no existe
         if self._on_response and watched:
             asyncio.create_task(
                 self._inspect_response(client_ip, path, response.status))
         return response
 
-    async def _apply_guard(self, request: web.Request, client_ip: str):
-        """Devuelve la respuesta de rechazo, o None si la petición sigue."""
+    async def _inspect_request(self, request: web.Request, client_ip: str):
         body = await request.read()
         try:
-            verdict = self._guard.inspect(request.raw_path, request.headers, body)
+            return self._guard.inspect(request.raw_path, request.headers, body)
         except Exception as e:
             logger.error(f"[GUARD] Error inspeccionando: {type(e).__name__}")
             return None
-        if verdict is None:
-            return None
+
+    async def _apply_guard(self, request: web.Request, client_ip: str, verdict):
+        """Devuelve la respuesta de rechazo, o None si la petición sigue."""
         self._guard_hits[verdict.kind] = self._guard_hits.get(verdict.kind, 0) + 1
         logger.warning(
             f"[GUARD] {verdict.kind}:{verdict.rule} en {verdict.where} — "
