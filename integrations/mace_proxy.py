@@ -29,12 +29,16 @@ from typing import Optional, Callable, Set
 
 import aiohttp
 from aiohttp import web
+from multidict import CIMultiDict
 from yarl import URL
 
 logger = logging.getLogger("aegis.mace.proxy")
 
 # IPs que nunca se bloquean — el watchdog usa 127.0.0.1 para health checks
-LOOPBACK_WHITELIST: frozenset[str] = frozenset({"127.0.0.1", "::1"})
+# Nunca se bloquean ni se analizan: loopback y las IPs de AEGIS_ALLOW_IPS
+# (la del propio operador y la del servidor).
+LOOPBACK_WHITELIST: frozenset[str] = frozenset({"127.0.0.1", "::1"}) | frozenset(
+    ip.strip() for ip in os.environ.get("AEGIS_ALLOW_IPS", "").split(",") if ip.strip())
 
 
 # ─────────────────────────────────────────────
@@ -372,7 +376,9 @@ class MaceProxy:
 
     async def start(self):
         """Inicia el proxy. No bloquea — retorna tras el bind."""
-        self._session = aiohttp.ClientSession(timeout=self._timeout)
+        self._session = aiohttp.ClientSession(
+            timeout=self._timeout, auto_decompress=False,
+            cookie_jar=aiohttp.DummyCookieJar())
 
         app = web.Application()
         app.router.add_route("*", "/{path_info:.*}", self._handle)
@@ -484,14 +490,15 @@ class MaceProxy:
                 return rejected
 
         # 2. Inspección en background — fire-and-forget, sin latencia añadida
-        if self._on_request:
+        watched = client_ip not in LOOPBACK_WHITELIST
+        if self._on_request and watched:
             asyncio.create_task(
                 self._inspect(client_ip, self._listen_port, path, method)
             )
 
         # 3. Reenviar a MACE
         response = await self._forward(request, client_ip)
-        if self._on_response:
+        if self._on_response and watched:
             asyncio.create_task(
                 self._inspect_response(client_ip, path, response.status))
         return response
@@ -508,7 +515,8 @@ class MaceProxy:
             return None
         self._guard_hits[verdict.kind] = self._guard_hits.get(verdict.kind, 0) + 1
         logger.warning(
-            f"[GUARD] {verdict.kind}:{verdict.rule} en {verdict.where} — ip={client_ip} "
+            f"[GUARD] {verdict.kind}:{verdict.rule} en {verdict.where} — "
+            f"sitio={self._listen_port} ip={client_ip} "
             f"{request.method} {request.path[:120]!r} modo={self._guard_mode}")
         if self._guard_mode != "block":
             return None
@@ -559,7 +567,8 @@ class MaceProxy:
             if k.lower() not in self.HOP_BY_HOP
         }
         headers["X-Forwarded-For"]   = client_ip
-        headers["X-Forwarded-Proto"] = "http"
+        if not _peer_is_trusted(request.remote or "", self._trusted_proxies):
+            headers["X-Forwarded-Proto"] = "http"
         headers["X-Forwarded-By"]    = "AEGIS-MaceProxy"
 
         try:
@@ -576,10 +585,11 @@ class MaceProxy:
                 self._stats.bytes_forwarded    += len(resp_body)
 
                 # Filtrar hop-by-hop en la respuesta
-                resp_headers = {
-                    k: v for k, v in resp.headers.items()
+                # CIMultiDict: un dict perdía todos los Set-Cookie menos uno.
+                resp_headers = CIMultiDict(
+                    (k, v) for k, v in resp.headers.items()
                     if k.lower() not in self.HOP_BY_HOP
-                }
+                )
 
                 logger.debug(
                     f"[PROXY] → {request.method} {request.path} "

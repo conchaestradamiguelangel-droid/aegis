@@ -557,7 +557,8 @@ class AegisSystem:
         )
 
         if self._telegram:
-            self._reporter.set_telegram(self._telegram)
+            if os.environ.get("AEGIS_ALERT_BEHAVIOUR", "1") != "0":
+                self._reporter.set_telegram(self._telegram)
             await self._telegram.send_startup()
 
     async def stop(self):
@@ -754,7 +755,8 @@ class AegisSystem:
     async def _on_detection_lockdown(self, detection: DetectionEvent):
         """C3 → C4: detección de patrón activa lockdown sin jump."""
         _t0 = time.monotonic()
-        if self._telegram:
+        notify = os.environ.get("AEGIS_ALERT_BEHAVIOUR", "1") != "0"
+        if self._telegram and notify:
             await self._telegram.on_threat_detected(detection)
         if self._enlil:
             await self._enlil.on_threat_detected(detection)
@@ -767,7 +769,7 @@ class AegisSystem:
         )
         self._timing_lockdown.record((time.monotonic() - _t0_lock) * 1000)
         self._timing_detection.record((time.monotonic() - _t0) * 1000)
-        if self._telegram and result:
+        if self._telegram and result and notify:
             lockdown_id = getattr(result, "lockdown_id", str(result))
             await self._telegram.on_lockdown(
                 lockdown_id,
@@ -1009,12 +1011,13 @@ class AegisSystem:
         from layers.http_guard           import HttpGuard, load_canary
 
         # Crear proxy y conector
+        guard = HttpGuard(load_canary(os.path.join("state", "canary_token")))
         self._mace_proxy = MaceProxy(
             target_url  = target_url,
             listen_port = listen_port,
             on_request  = self.detector.register_network_event,
             on_response = self.detector.register_response,
-            guard       = HttpGuard(load_canary(os.path.join("state", "canary_token"))),
+            guard       = guard,
             on_guard    = self._on_guard_verdict,
         )
         self._mace_connector = MaceConnector(
@@ -1039,6 +1042,25 @@ class AegisSystem:
 
         # Arrancar el proxy
         await self._mace_proxy.start()
+
+        # Sitios web adicionales detrás de nginx: "8090=http://127.0.0.1:8480,..."
+        # Comparten detector, señuelos y lista de bloqueo con el proxy principal.
+        self._site_proxies = []
+        for spec in filter(None, os.environ.get("AEGIS_SITES", "").split(",")):
+            port, _, upstream = spec.strip().partition("=")
+            site = MaceProxy(
+                target_url      = upstream,
+                listen_host     = "127.0.0.1",
+                listen_port     = int(port),
+                on_request      = self.detector.register_network_event,
+                on_response     = self.detector.register_response,
+                blocklist       = self._mace_connector._proxy.blocklist,
+                trusted_proxies = "127.0.0.1",
+                guard           = guard,
+                on_guard        = self._on_guard_verdict,
+            )
+            await site.start()
+            self._site_proxies.append(site)
 
         # Restaurar estado desde checkpoint (diferido desde start())
         pending = getattr(self, "_pending_checkpoint", None)
@@ -1073,6 +1095,8 @@ class AegisSystem:
 
     async def stop_mace_integration(self):
         """Detiene el proxy de MACE limpiamente."""
+        for site in getattr(self, "_site_proxies", []):
+            await site.stop()
         proxy = getattr(self, "_mace_proxy", None)
         if proxy:
             await proxy.stop()

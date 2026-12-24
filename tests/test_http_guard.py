@@ -13,7 +13,7 @@ from integrations.mace_connector import MaceConnector   # noqa: E402
 from integrations.mace_proxy import MaceProxy           # noqa: E402
 from layers.http_guard import HttpGuard, load_canary    # noqa: E402
 
-CANARY = "sk_live_" + "a1" * 20
+CANARY = "ak_prod_" + "a1" * 20
 guard = HttpGuard(CANARY)
 
 ATTACKS = [
@@ -156,3 +156,50 @@ def test_monitor_mode_only_records():
         assert (await hit("/.env"))[0] == 200
         assert seen == ["/.env"] and not blocked("203.0.113.7")
     _run(scenario, guard_mode="monitor")
+
+
+def test_compressed_bytes_and_cookies_pass_untouched():
+    import gzip
+    payload = gzip.compress(b"hello " * 100)
+
+    async def main():
+        async def upstream(request):
+            resp = web.Response(body=payload, headers={"Content-Encoding": "gzip"})
+            resp.set_cookie("a", "1")
+            resp.set_cookie("b", "2")
+            return resp
+
+        app = web.Application()
+        app.router.add_route("*", "/{p:.*}", upstream)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        proxy = MaceProxy(target_url=f"http://127.0.0.1:{port}", listen_host="127.0.0.1",
+                          listen_port=0, guard=guard)
+        await proxy.start()
+        pport = proxy._site._server.sockets[0].getsockname()[1]
+        try:
+            async with aiohttp.ClientSession(auto_decompress=False) as s:
+                async with s.get(f"http://127.0.0.1:{pport}/", headers={"Accept-Encoding": "gzip"}) as r:
+                    assert await r.read() == payload
+                    assert r.headers["Content-Encoding"] == "gzip"
+                    assert len(r.headers.getall("Set-Cookie")) == 2
+        finally:
+            await proxy.stop()
+            await runner.cleanup()
+
+    asyncio.run(main())
+
+
+def test_courtesy_files_are_not_reconnaissance():
+    from layers.detector import AegisDetector
+
+    async def main():
+        detector = AegisDetector()
+        for path in ("/robots.txt", "/sitemap.xml", "/.well-known/agent-card.json", "/sitemap_index.xml"):
+            await detector.register_response("198.51.100.20", 443, path, 404)
+        assert detector.total_detections() == 0
+
+    asyncio.run(main())

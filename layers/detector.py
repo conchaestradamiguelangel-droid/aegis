@@ -754,7 +754,9 @@ class AegisDetector:
         if not 400 <= status < 500 or status == 401:
             return
         # Los navegadores piden estos iconos solos, existan o no.
-        if path == "/favicon.ico" or path.startswith("/apple-touch-icon"):
+        # Los buscadores y agentes preguntan además por estos ficheros de cortesía.
+        if (path == "/favicon.ico" or path == "/robots.txt" or path.startswith(
+                ("/apple-touch-icon", "/.well-known/", "/sitemap"))):
             return
         await self._register_active_event(
             self._active.register_failed_path, ip=ip, path=path)

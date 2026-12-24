@@ -26,7 +26,7 @@ from urllib.parse import unquote_plus
 logger = logging.getLogger("aegis.http_guard")
 
 MAX_BODY_INSPECT = 64 * 1024
-CANARY_PREFIX = "sk_live_"
+CANARY_PREFIX = "ak_prod_"
 
 
 @dataclass(frozen=True)
