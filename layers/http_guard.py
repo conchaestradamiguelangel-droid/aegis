@@ -55,11 +55,16 @@ DECOY_PATHS = (
 # Real pages on sites built with these technologies: they are only bait if the app lacks them.
 STACK_RULES = frozenset({"wordpress", "php_probe"})
 
+# A SQL comment with a single way of matching it and a bounded length. With `.*?` inside a
+# repeated group, a 120-byte request kept the regex engine busy for hours (ReDoS).
+_COMMENT = r"/\*(?:[^*]|\*(?!/)){0,200}\*/"
+
 # Unambiguous in any part of a request, including free text typed by a person.
 _ANYWHERE = (
     ("log4shell",    _rx(r"\$\{\s*(jndi|\$\{)\s*:?")),
-    ("sqli_union",   _rx(r"\bunion\b(\s|/\*.*?\*/|\()+(all(\s|/\*.*?\*/)+)?select\b[\s(]+(null|\d|@@|[\w.]+\s*,)")),
-    ("xss_tag",      _rx(r"<\s*script[\s/>]|<\s*[a-z]+[^<>]*\son(error|load|mouseover|focus)\s*=")),
+    ("sqli_union",   _rx(r"\bunion\b(?:\s|\(|" + _COMMENT + r")+(?:all(?:\s|" + _COMMENT + r")+)?"
+                          r"select\b[\s(]+(?:null|\d|@@|[\w.]+\s*,)")),
+    ("xss_tag",      _rx(r"<\s*script[\s/>]|<\s*[a-z][^<>]*\son(error|load|mouseover|focus)\s*=")),
     ("traversal",    _rx(r"(\.\.[/\\]){3,}|\.\.[/\\].{0,100}?(etc[/\\](passwd|shadow)|win\.ini)")),
     ("php_wrapper",  _rx(r"php://(filter|input)|allow_url_include")),
 )
@@ -67,7 +72,7 @@ _ANYWHERE = (
 # Only for path, query and headers: a chat message may legitimately mention these.
 _URL_ONLY = (
     ("sensitive_file", _rx(r"/etc/(passwd|shadow)\b|\bproc/self/environ\b|(^|[=/\\])\.env(\.|&|$)")),
-    ("sqli_boolean",   _rx(r"['\")]\s*(or|and|xor)\s+['\"(]*\s*(\d+|'[^']*')\s*=\s*['\"]?(\d+|[^'&]*')")),
+    ("sqli_boolean",   _rx(r"['\")]\s*(or|and|xor)\s+(?:['\"(]+\s*)?(\d+|'[^']*')\s*=\s*['\"]?(\d+|[^'&]*')")),
     ("sqli_function",  _rx(r"\b(sleep|pg_sleep|benchmark)\s*\(\s*\d|\bwaitfor\s+delay\b|\binformation_schema\b|;\s*drop\s+table\b")),
     ("cmd_injection",  _rx(r"(;|\||&&|\$\(|`)\s*(wget|curl|nc|bash|sh|chmod|cat)\s+[-/\w]|/bin/(ba)?sh\b")),
     ("ssrf_metadata",  _rx(r"169\.254\.169\.254|metadata\.google\.internal")),
