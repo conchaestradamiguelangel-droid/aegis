@@ -393,6 +393,9 @@ class MaceProxy:
         """Inicia el proxy. No bloquea — retorna tras el bind."""
         self._session = aiohttp.ClientSession(
             timeout=self._timeout, auto_decompress=False,
+            # Add nothing the visitor did not send: asking for gzip on their behalf handed
+            # compressed pages to clients that cannot read them
+            skip_auto_headers=("Accept", "Accept-Encoding", "User-Agent", "Content-Type"),
             max_line_size=_MAX_HEADER, max_field_size=_MAX_HEADER,
             cookie_jar=aiohttp.DummyCookieJar(), connector=aiohttp.TCPConnector(limit=1000))
 

@@ -46,6 +46,9 @@ async def _upstream(request):
         response.set_cookie("a", "1")
         response.set_cookie("b", "2")
         return response
+    if request.path == "/asked":
+        return web.json_response({name: request.headers.getall(name, []) for name in
+                                  ("Accept", "Accept-Encoding", "User-Agent")})
     return web.json_response({name: request.headers.getall(name, []) for name in
                               ("X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host")})
 
@@ -122,6 +125,16 @@ def test_client_cannot_forge_its_address_or_host():
             seen = await response.json()
         assert seen == {"X-Forwarded-For": ["127.0.0.1"], "X-Real-IP": ["127.0.0.1"],
                         "Forwarded": [], "X-Forwarded-Host": []}
+
+    _run(scenario)
+
+
+def test_nothing_is_asked_of_the_app_that_the_visitor_did_not_ask():
+    async def scenario(session, base, banned, proxy):
+        skip = ("Accept", "Accept-Encoding", "User-Agent")
+        async with aiohttp.ClientSession(skip_auto_headers=skip) as bare:
+            async with bare.get(base + "/asked") as response:
+                assert await response.json() == {name: [] for name in skip}
 
     _run(scenario)
 
