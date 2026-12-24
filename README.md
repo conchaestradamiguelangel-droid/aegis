@@ -79,6 +79,23 @@ Threat flow: Detection (C3) -> Atomic lockdown (C4) -> Twin jump (C1) -> Forensi
 
 ---
 
+## Inline HTTP Guard
+
+Every proxied request is inspected before it reaches the protected service (`layers/http_guard.py`):
+
+| Check | What happens |
+|---|---|
+| Decoy path (`/.env`, `/.git/config`, `wp-login.php`, leaked dumps...) | IP banned on the first hit; `.env` and VCS decoys hand out a fake credential |
+| Fake credential used again, from any IP | Banned, and the full C2 -> C3 -> C4 chain runs |
+| Attack signature (SQLi, XSS, traversal, command injection, Log4Shell, SSRF) in path, query, headers or body | Request rejected; IP banned on the second one within 10 minutes |
+
+`AEGIS_GUARD_MODE` is `block` (default), `monitor` (log only) or `off`.
+
+This is a small rule set tuned to avoid false positives. It is **not** a full WAF: it does not replace
+OWASP CRS, CrowdSec or a comparable product, and a determined attacker can obfuscate around it.
+
+---
+
 ## Post-Quantum Cryptography
 
 | Algorithm   | Standard      | Role                      |

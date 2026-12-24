@@ -26,6 +26,7 @@ FILOSOFÍA:
 """
 
 import asyncio
+import os
 import time
 import logging
 import secrets
@@ -679,6 +680,13 @@ class AegisSystem:
     # HANDLERS DE CONEXIÓN
     # ─────────────────────────────────────────
 
+    async def _on_guard_verdict(self, ip: str, verdict, method: str, path: str):
+        """Bloquea en el proxy; el señuelo robado además activa la cadena completa."""
+        await self._mace_connector.on_guard(ip, verdict, method, path)
+        if verdict.kind == "honeytoken":
+            await self.minefield.touch_credential(
+                "api_key:canary", ip, self._mace_proxy._listen_port, method=method)
+
     async def _on_shield_probe(self, probe_event):
         """C0.5 → C3: probe del escudo alimenta detector."""
         await self.detector.register_shield_probe(probe_event)
@@ -998,6 +1006,7 @@ class AegisSystem:
         """
         from integrations.mace_proxy     import MaceProxy
         from integrations.mace_connector import MaceConnector
+        from layers.http_guard           import HttpGuard, load_canary
 
         # Crear proxy y conector
         self._mace_proxy = MaceProxy(
@@ -1005,6 +1014,8 @@ class AegisSystem:
             listen_port = listen_port,
             on_request  = self.detector.register_network_event,
             on_response = self.detector.register_response,
+            guard       = HttpGuard(load_canary(os.path.join("state", "canary_token"))),
+            on_guard    = self._on_guard_verdict,
         )
         self._mace_connector = MaceConnector(
             proxy       = self._mace_proxy,

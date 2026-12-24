@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import time
 from datetime import datetime, timezone
 from typing import Optional, TYPE_CHECKING
 
@@ -76,6 +77,7 @@ class MaceConnector:
                 )
         self._webhook_url = webhook_url
         self._event_log:   list = []
+        self._strikes: dict = {}
         self._blocks_total = 0
         self._wal = wal
 
@@ -86,6 +88,9 @@ class MaceConnector:
         )
 
     # ── Callbacks para registrar en AEGIS ────────────────────────────────────
+
+    STRIKE_WINDOW_S = 600
+    MAX_STRIKE_IPS  = 10_000
 
     async def on_detection(self, detection_event: DetectionEvent) -> None:
         """
@@ -129,6 +134,26 @@ class MaceConnector:
             asyncio.create_task(
                 self._notify_webhook("mine_contact", [ip], mine_name)
             )
+
+    async def on_guard(self, ip: str, verdict, method: str = "", path: str = "") -> None:
+        """
+        Respuesta a la inspección en línea del proxy.
+
+        Señuelo o credencial señuelo: bloqueo inmediato. Firma de ataque: la
+        petición ya se ha rechazado; la IP se bloquea a la segunda en 10 min.
+        """
+        reason = f"GUARD:{verdict.kind}:{verdict.rule}"
+        if verdict.kind == "signature":
+            now = time.monotonic()
+            last = self._strikes.pop(ip, None)
+            if last is None or now - last > self.STRIKE_WINDOW_S:
+                self._strikes[ip] = now
+                while len(self._strikes) > self.MAX_STRIKE_IPS:
+                    self._strikes.pop(next(iter(self._strikes)))
+                return
+        ttl = self.MINE_BLOCK_TTL_S if verdict.kind == "honeytoken" else self._block_ttl
+        self._block_ip(ip, ttl, reason=reason)
+        self._log_event("GUARD", [ip], reason)
 
     async def on_lockdown(self, snapshot: dict) -> None:
         """

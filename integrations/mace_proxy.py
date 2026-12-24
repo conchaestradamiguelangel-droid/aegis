@@ -29,6 +29,7 @@ from typing import Optional, Callable, Set
 
 import aiohttp
 from aiohttp import web
+from yarl import URL
 
 logger = logging.getLogger("aegis.mace.proxy")
 
@@ -325,6 +326,9 @@ class MaceProxy:
         timeout_s:    float    = 30.0,
         trusted_proxies: Optional[str] = None,
         on_response:  Optional[Callable] = None,
+        guard=None,
+        on_guard:     Optional[Callable] = None,
+        guard_mode:   Optional[str] = None,
     ):
         self._target      = target_url.rstrip("/")
         self._listen_host = listen_host
@@ -332,6 +336,10 @@ class MaceProxy:
         self._on_request  = on_request     # callback → C3
         self._on_response = on_response    # callback async → C3 (ruta + status)
         self._blocklist   = blocklist or Blocklist()
+        self._guard       = guard          # layers.http_guard.HttpGuard
+        self._on_guard    = on_guard       # async (ip, verdict, method, path)
+        self._guard_mode  = (guard_mode or os.environ.get("AEGIS_GUARD_MODE", "block")).lower()
+        self._guard_hits: dict = {}
         self._timeout     = aiohttp.ClientTimeout(total=timeout_s)
         self._stats       = ProxyStats()
 
@@ -465,6 +473,16 @@ class MaceProxy:
                 content_type = ctype,
             )
 
+        # Solo se reenvían rutas relativas (nada de "GET http://otro-host/").
+        if not request.raw_path.startswith("/"):
+            return web.Response(status=400)
+
+        # 1b. Inspección en línea: señuelos, señuelo robado y firmas de ataque
+        if self._guard and self._guard_mode != "off":
+            rejected = await self._apply_guard(request, client_ip)
+            if rejected is not None:
+                return rejected
+
         # 2. Inspección en background — fire-and-forget, sin latencia añadida
         if self._on_request:
             asyncio.create_task(
@@ -477,6 +495,35 @@ class MaceProxy:
             asyncio.create_task(
                 self._inspect_response(client_ip, path, response.status))
         return response
+
+    async def _apply_guard(self, request: web.Request, client_ip: str):
+        """Devuelve la respuesta de rechazo, o None si la petición sigue."""
+        body = await request.read()
+        try:
+            verdict = self._guard.inspect(request.raw_path, request.headers, body)
+        except Exception as e:
+            logger.error(f"[GUARD] Error inspeccionando: {type(e).__name__}")
+            return None
+        if verdict is None:
+            return None
+        self._guard_hits[verdict.kind] = self._guard_hits.get(verdict.kind, 0) + 1
+        logger.warning(
+            f"[GUARD] {verdict.kind}:{verdict.rule} en {verdict.where} — ip={client_ip} "
+            f"{request.method} {request.path[:120]!r} modo={self._guard_mode}")
+        if self._guard_mode != "block":
+            return None
+        self._stats.requests_blocked += 1
+        if self._on_guard:
+            try:
+                await self._on_guard(ip=client_ip, verdict=verdict,
+                                     method=request.method, path=request.path)
+            except Exception as e:
+                logger.error(f"[GUARD] Error al responder: {type(e).__name__}")
+        if verdict.kind == "decoy":
+            body, status, ctype = self._guard.decoy_response(verdict)
+        else:
+            body, status, ctype = self.BLOCKED_RESPONSE
+        return web.Response(body=body, status=status, content_type=ctype)
 
     async def _inspect_response(self, ip: str, path: str, status: int):
         """Informa a C3 del resultado. Nunca propaga excepciones."""
@@ -502,9 +549,9 @@ class MaceProxy:
         self, request: web.Request, client_ip: str
     ) -> web.Response:
         """Reenvía la petición a MACE y devuelve su respuesta."""
-        target_url = f"{self._target}{request.path}"
-        if request.query_string:
-            target_url += f"?{request.query_string}"
+        # Tal cual llegó: decodificar la ruta cambiaría lo que recibe MACE
+        # (un %3F pasaba a ser el inicio de la query).
+        target_url = URL(f"{self._target}{request.raw_path}", encoded=True)
 
         # Filtrar hop-by-hop headers
         headers = {
@@ -590,6 +637,8 @@ class MaceProxy:
             "running":          self._runner is not None,
             "upstream_healthy": self._is_healthy,
             "blocked_ips":      self._blocklist.active_count(),
+            "guard":            {"mode": self._guard_mode if self._guard else "off",
+                                 "hits": dict(self._guard_hits)},
             "stats":            self._stats.to_dict(),
         }
 
