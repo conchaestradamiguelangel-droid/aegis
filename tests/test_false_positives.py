@@ -102,6 +102,23 @@ def test_two_broken_links_are_tolerated():
     _run(scenario)
 
 
+def test_reading_several_pages_is_not_automation():
+    async def scenario(hit, blocked):
+        for _ in range(30):
+            for path in PAGE:
+                await hit(path)
+        assert not blocked()
+    _run(scenario)
+
+
+def test_stale_asset_links_are_tolerated():
+    async def scenario(hit, blocked):
+        for n in range(6):
+            await hit(f"/mace/old-{n}.png")
+        assert not blocked()
+    _run(scenario)
+
+
 def test_password_prompt_on_several_resources_is_not_recon():
     async def scenario(hit, blocked):
         for path in ["/private/", "/private/app.js", "/private/manifest.json", "/private/icon.svg"]:
@@ -112,15 +129,16 @@ def test_password_prompt_on_several_resources_is_not_recon():
 
 # ── Ataques: deben seguir bloqueados ──────────────────────────────────────
 
-@pytest.mark.parametrize("paths", [
-    ["/admin", "/.env", "/wp-login.php"],
-    ["/.git/config", "/phpmyadmin/", "/config.php"],
-    ["/backup.zip", "/server-status", "/actuator/env"],
-])
-def test_scanner_blocked_after_three_misses(paths):
+GUESSES = ["/admin", "/backup.zip", "/server-status", "/actuator/env", "/config.php",
+           "/phpmyadmin/", "/db.sql", "/old", "/dev", "/private.key"]
+
+
+def test_scanner_blocked_after_ten_misses():
     async def scenario(hit, blocked):
-        for path in paths:
+        for path in GUESSES[:9]:
             await hit(path)
+        assert not blocked()
+        await hit(GUESSES[9])
         assert blocked()
         assert await hit("/mace/") == 403
     _run(scenario)
@@ -128,7 +146,7 @@ def test_scanner_blocked_after_three_misses(paths):
 
 def test_scanner_mixing_real_pages_is_blocked():
     async def scenario(hit, blocked):
-        for path in ["/", "/.env", "/mace/", "/admin", "/mace/icon.svg", "/wp-admin"]:
+        for path in ["/", "/mace/", "/mace/icon.svg"] + GUESSES:
             await hit(path)
         assert blocked()
     _run(scenario)
@@ -136,15 +154,15 @@ def test_scanner_mixing_real_pages_is_blocked():
 
 def test_flood_on_one_existing_path_is_blocked():
     async def scenario(hit, blocked):
-        statuses = [await hit("/mace/stats") for _ in range(40)]
+        statuses = [await hit("/mace/stats") for _ in range(230)]
         assert blocked()
-        assert statuses.index(403) <= 26
+        assert statuses.index(403) <= 201
     _run(scenario)
 
 
 def test_attacker_does_not_block_others():
     async def scenario(hit, blocked):
-        for path in ["/admin", "/.env", "/wp-login.php"]:
+        for path in GUESSES:
             await hit(path, ip="198.51.100.9")
         assert blocked("198.51.100.9")
         assert await hit("/mace/") == 200

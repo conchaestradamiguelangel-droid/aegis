@@ -27,7 +27,7 @@ import logging
 import secrets
 import time
 from collections import OrderedDict, deque
-from dataclasses import dataclass, asdict, replace
+from dataclasses import dataclass, asdict, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from itertools import islice
@@ -152,6 +152,7 @@ class IPProfile:
     ports_touched:    set            # puertos contactados
     request_times:    deque          # timestamps de peticiones (ventana 60s)
     total_events:     int = 0
+    path_times:       dict = field(default_factory=dict)  # ruta → última vez (reconocimiento)
 
     def __post_init__(self):
         if not isinstance(self.request_times, deque):
@@ -185,6 +186,16 @@ class IPProfile:
         """Record a path as exploration evidence (bounded)."""
         if path and len(self.paths_touched) < _PROFILE_EVIDENCE_LIMIT:
             self.paths_touched.add(path)
+        if path:
+            self.path_times.pop(path, None)
+            self.path_times[path] = time.monotonic()
+            while len(self.path_times) > _PROFILE_EVIDENCE_LIMIT:
+                del self.path_times[next(iter(self.path_times))]
+
+    def recent_paths(self, window: float) -> list:
+        """Distinct paths seen in the last `window` seconds."""
+        cutoff = time.monotonic() - window
+        return [p for p, seen in self.path_times.items() if seen >= cutoff]
 
     # Una "tasa" no se puede medir con un solo dato. Sin este mínimo, una IP
     # vista por primera vez (elapsed ≈ 0, 1 sola petición) produce tasas
@@ -336,9 +347,11 @@ class ActiveAgent:
     """
 
     # Umbrales de comportamiento — todos basados en observación, no en firmas
-    RECON_PATHS_THRESHOLD     = 3      # ≥3 rutas distintas en 30s → reconocimiento
+    RECON_PATHS_THRESHOLD     = 10     # ≥10 rutas distintas en 30s → reconocimiento
+    RECON_WINDOW_S            = 30.0   # ventana deslizante: navegar antes no lo evita
     EXPLORATION_PORTS_THRESHOLD = 3    # ≥3 puertos distintos → exploración
-    AUTOMATION_RPS_THRESHOLD  = 5.0    # ≥5 req/s → automatización (imposible humano)
+    # ≥200 peticiones en 5s. Con 5 req/s, leer dos páginas bloqueaba al visitante.
+    AUTOMATION_RPS_THRESHOLD  = 40.0
     COORDINATION_SYNC_WINDOW  = 2.0    # IPs sincronizadas en ventana de 2s
     COORDINATION_MIN_IPS      = 2      # mínimo 2 IPs para considerar coordinación
 
@@ -405,10 +418,9 @@ class ActiveAgent:
         self, profile: IPProfile, t0: float
     ) -> Optional[DetectionEvent]:
         """Reconocimiento: exploración sistemática de múltiples rutas."""
-        if profile.unique_paths() < self.RECON_PATHS_THRESHOLD:
+        recent = profile.recent_paths(self.RECON_WINDOW_S)
+        if len(recent) < self.RECON_PATHS_THRESHOLD:
             return None
-        if profile.time_active_seconds() > 30:
-            return None   # demasiado lento para ser reconocimiento activo
 
         detection = DetectionEvent(
             detection_id   = secrets.token_hex(6).upper(),
@@ -417,8 +429,8 @@ class ActiveAgent:
             confidence     = ThreatConfidence.HIGH,
             source_ips     = [profile.ip],
             indicators     = [
-                f"{profile.unique_paths()} rutas distintas exploradas en {profile.time_active_seconds():.1f}s",
-                f"Rutas: {list(profile.paths_touched)[:5]}",
+                f"{len(recent)} rutas distintas exploradas en {self.RECON_WINDOW_S:.0f}s",
+                f"Rutas: {recent[:5]}",
                 f"Total eventos: {profile.total_events}",
             ],
             evidence       = {
