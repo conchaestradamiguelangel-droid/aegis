@@ -13,13 +13,15 @@ This roadmap reflects the current direction of AEGIS. Priorities are set by prod
 
 ---
 
-## v1.2 — Intelligence Layer (Q4 2026) — shipped
+## v1.2 — Intelligence Layer — partly shipped
 
-- [x] Low-and-slow / LOtL (Living-off-the-Land) detection in C8 ([#23](../../issues/23))
+Unchecked items below exist as modules but are **not wired into the running service**.
+
+- [ ] Low-and-slow / LOtL (Living-off-the-Land) detection in C8 ([#23](../../issues/23))
 - [x] Forensic log integrity — append-only tamper detection in C7 ([#22](../../issues/22))
-- [x] Supply chain integrity verification for AEGIS dependencies ([#21](../../issues/21))
-- [x] Adversarial baseline poisoning detection in C8 Learning layer ([#20](../../issues/20))
-- [x] Low-and-slow baseline drift alerting in C3 Detector ([#19](../../issues/19))
+- [ ] Supply chain integrity verification for AEGIS dependencies ([#21](../../issues/21))
+- [ ] Adversarial baseline poisoning detection in C8 Learning layer ([#20](../../issues/20))
+- [ ] Low-and-slow baseline drift alerting in C3 Detector ([#19](../../issues/19))
 
 ---
 
@@ -27,10 +29,19 @@ This roadmap reflects the current direction of AEGIS. Priorities are set by prod
 
 Open for contributors:
 
-- [ ] Webhook push for incident events ([#40](../../issues/40)) — *good first issue*
-- [ ] Syslog-ng / rsyslog adapter ([#41](../../issues/41)) — *good first issue*
+- [x] Webhook push for incident events ([#40](../../issues/40)) — *good first issue*
+- [x] Syslog-ng / rsyslog adapter ([#41](../../issues/41)) — *good first issue*
 - [ ] Elasticsearch native export for SIEM platforms
 - [ ] MISP threat intelligence feed integration
+
+---
+
+## Next — prove it
+
+- [ ] Public, reproducible benchmark: attack and benign traffic, detection, false positives, latency
+- [ ] Decoy sets that vary per installation
+- [ ] Decoy hits signed with ML-DSA-87 so a third party can verify them
+- [ ] Wire in or remove the four unused modules
 
 ---
 

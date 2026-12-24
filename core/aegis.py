@@ -551,9 +551,7 @@ class AegisSystem:
 
         logger.info(
             f"[AEGIS] ═══ SISTEMA ONLINE ═══ "
-            f"id={self._id} | "
-            f"capas=10 | "
-            f"tests=318/318"
+            f"id={self._id}"
         )
 
         if self._telegram:
@@ -1011,7 +1009,7 @@ class AegisSystem:
         from layers.http_guard           import HttpGuard, load_canary
 
         # Crear proxy y conector
-        guard = HttpGuard(load_canary(os.path.join("state", "canary_token")))
+        guard = HttpGuard(load_canary(os.path.join(str(self._persistence._state_dir), "canary_token")))
         self._mace_proxy = MaceProxy(
             target_url  = target_url,
             listen_port = listen_port,

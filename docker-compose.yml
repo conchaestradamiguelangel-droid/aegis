@@ -3,18 +3,21 @@ services:
     build: .
     container_name: aegis
     environment:
+      AEGIS_TARGET: ${AEGIS_TARGET:?set AEGIS_TARGET to the web service to protect}
+      AEGIS_GUARD_MODE: ${AEGIS_GUARD_MODE:-block}
       AEGIS_TG_TOKEN: ${AEGIS_TG_TOKEN:-}
       AEGIS_TG_CHAT: ${AEGIS_TG_CHAT:-}
       AEGIS_API_KEY: ${AEGIS_API_KEY:-}
       ABUSEIPDB_API_KEY: ${ABUSEIPDB_API_KEY:-}
     ports:
       - "8080:8080"
-      - "8081:8081"
     volumes:
       - aegis-state:/app/state
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8081/health"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3

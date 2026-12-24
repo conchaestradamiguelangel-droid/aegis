@@ -28,6 +28,7 @@ _CORE_SCRIPTS = [
     "test_abuseipdb_enricher.py",
     "test_status_incidents.py",
     "test_enlil_connector.py",
+    "test_block_persistence.py",
 ]
 
 # test_aegis.py es el test principal de integracion (más lento)
@@ -72,3 +73,14 @@ def test_enlil_bridge_e2e():
     )
     if result.returncode != 0:
         pytest.fail("test_enlil_bridge_e2e.py falló: " + (result.stdout or "")[-3000:])
+
+
+@pytest.mark.parametrize("module", ["test_http_guard.py", "test_false_positives.py"])
+def test_pytest_module(module):
+    """Guardián en línea y falsos positivos (ficheros escritos como tests de pytest)."""
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", str(_TESTS_DIR / module), "-q", "-p", "no:cacheprovider"],
+        capture_output=True, text=True, timeout=120, cwd=str(_TESTS_DIR.parent),
+    )
+    if result.returncode != 0:
+        pytest.fail(f"{module} falló: " + (result.stdout or "")[-3000:])

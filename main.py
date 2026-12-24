@@ -52,9 +52,11 @@ def _arg(flag: str, default=None):
     except (ValueError, IndexError):
         return default
 
-MACE_ENABLED  = "--mace" in sys.argv
+# --target URL (o AEGIS_TARGET) → web a proteger; basta con esto para activar el proxy
+TARGET        = _arg("--target") or os.environ.get("AEGIS_TARGET")
+MACE_ENABLED  = "--mace" in sys.argv or bool(TARGET)
 MACE_PORT     = int(_arg("--mace-port",    "8080"))
-MACE_TARGET   = _arg("--mace-target", "http://localhost:8000")
+MACE_TARGET   = _arg("--mace-target") or TARGET or "http://localhost:8000"
 MACE_WEBHOOK  = _arg("--mace-webhook", None)
 STATE_DIR     = _arg("--state-dir",   "state")
 STATUS_PORT   = int(_arg("--status-port", "8081"))
@@ -100,7 +102,7 @@ def print_banner():
     print()
     print("  ╔══════════════════════════════════════════════════╗")
     print("  ║           AEGIS — Sistema Defensivo             ║")
-    print("  ║   100% defensivo · Post-cuántico · 10 capas     ║")
+    print("  ║   100% defensivo · señuelos y firmas en línea   ║")
     print("  ╚══════════════════════════════════════════════════╝")
     print()
 
@@ -287,6 +289,8 @@ async def main():
 
     if MACE_ENABLED:
         print(f"  Integración MACE: proxy en :{MACE_PORT} → {MACE_TARGET}")
+    else:
+        print("  AVISO: no se protege ninguna web. Usa --target URL o AEGIS_TARGET=URL")
 
     print("  Iniciando capas...")
 

@@ -7,4 +7,8 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 
 COPY . .
 
+HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
+  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=5)"]
+
+# Set AEGIS_TARGET to the web service to protect, e.g. http://app:8000
 CMD ["python", "main.py", "--no-interactive"]

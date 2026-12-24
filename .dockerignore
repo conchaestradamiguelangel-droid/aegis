@@ -1,0 +1,14 @@
+.git
+.github
+.env
+.env.*
+*.env
+state/
+logs/
+incidents/
+incidents_archive/
+*.log
+*.jsonl
+__pycache__/
+*.pyc
+.venv/

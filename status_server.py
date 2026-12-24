@@ -12,6 +12,7 @@ logger = logging.getLogger("aegis.status_server")
 
 _API_KEY = os.environ.get("AEGIS_API_KEY", "")
 REQUEST_ID_HEADER = "X-Request-ID"
+_REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def _json_safe(obj):
@@ -87,11 +88,11 @@ class AegisStatusServer:
     async def _handle_version(self, request: web.Request) -> web.Response:
         try:
             commit = subprocess.check_output(
-                ["git", "-C", "/root/aegis", "rev-parse", "--short", "HEAD"],
+                ["git", "-C", _REPO_DIR, "rev-parse", "--short", "HEAD"],
                 stderr=subprocess.DEVNULL, text=True
             ).strip()
             describe = subprocess.check_output(
-                ["git", "-C", "/root/aegis", "describe", "--tags"],
+                ["git", "-C", _REPO_DIR, "describe", "--tags"],
                 stderr=subprocess.DEVNULL, text=True
             ).strip()
         except Exception:
