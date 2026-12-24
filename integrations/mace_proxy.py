@@ -324,11 +324,13 @@ class MaceProxy:
         blocklist:    Optional[Blocklist] = None,
         timeout_s:    float    = 30.0,
         trusted_proxies: Optional[str] = None,
+        on_response:  Optional[Callable] = None,
     ):
         self._target      = target_url.rstrip("/")
         self._listen_host = listen_host
         self._listen_port = listen_port
         self._on_request  = on_request     # callback → C3
+        self._on_response = on_response    # callback async → C3 (ruta + status)
         self._blocklist   = blocklist or Blocklist()
         self._timeout     = aiohttp.ClientTimeout(total=timeout_s)
         self._stats       = ProxyStats()
@@ -470,15 +472,29 @@ class MaceProxy:
             )
 
         # 3. Reenviar a MACE
-        return await self._forward(request, client_ip)
+        response = await self._forward(request, client_ip)
+        if self._on_response:
+            asyncio.create_task(
+                self._inspect_response(client_ip, path, response.status))
+        return response
+
+    async def _inspect_response(self, ip: str, path: str, status: int):
+        """Informa a C3 del resultado. Nunca propaga excepciones."""
+        try:
+            await self._on_response(
+                ip=ip, port=self._listen_port, path=path, status=status)
+        except Exception as e:
+            logger.debug(f"[PROXY] Error en inspección de respuesta: {e}")
 
     async def _inspect(self, ip: str, port: int, path: str, method: str):
         """Alimenta C3 en background. Nunca propaga excepciones."""
+        # Con on_response, la ruta solo cuenta si luego falla con 4xx.
+        extra = {"count_path": False} if self._on_response else {}
         try:
             if asyncio.iscoroutinefunction(self._on_request):
-                await self._on_request(ip=ip, port=port, path=path)
+                await self._on_request(ip=ip, port=port, path=path, **extra)
             else:
-                self._on_request(ip=ip, port=port, path=path)
+                self._on_request(ip=ip, port=port, path=path, **extra)
         except Exception as e:
             logger.debug(f"[PROXY] Error en inspección: {e}")
 

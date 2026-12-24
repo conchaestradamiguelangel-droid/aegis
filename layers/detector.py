@@ -161,7 +161,8 @@ class IPProfile:
         if not isinstance(self.ports_touched, set):
             self.ports_touched = set(self.ports_touched)
 
-    def add_event(self, event_type: str, detail: str, port: int = 0):
+    def add_event(self, event_type: str, detail: str, port: int = 0,
+                  count_path: bool = True):
         """Record a single network event and update the behavioral profile.
 
         Args:
@@ -175,10 +176,15 @@ class IPProfile:
         self.total_events += 1
         # Saturating samples preserve >=3 for these rules, including slow
         # exploration. Do not age out or rotate the first distinct witnesses.
-        if detail and len(self.paths_touched) < _PROFILE_EVIDENCE_LIMIT:
-            self.paths_touched.add(detail)
+        if count_path:
+            self.add_path(detail)
         if port and len(self.ports_touched) < _PROFILE_EVIDENCE_LIMIT:
             self.ports_touched.add(port)
+
+    def add_path(self, path: str):
+        """Record a path as exploration evidence (bounded)."""
+        if path and len(self.paths_touched) < _PROFILE_EVIDENCE_LIMIT:
+            self.paths_touched.add(path)
 
     # Una "tasa" no se puede medir con un solo dato. Sin este mínimo, una IP
     # vista por primera vez (elapsed ≈ 0, 1 sola petición) produce tasas
@@ -202,8 +208,9 @@ class IPProfile:
         recent = sum(1 for t in self.request_times if t > cutoff)
         if recent < self._MIN_EVENTS_FOR_RATE:
             return 0.0
-        elapsed = min(window, now - self.first_seen)
-        return recent / elapsed if elapsed > 0 else 0.0
+        # Sobre la ventana completa: con un intervalo observado de
+        # milisegundos, la carga normal de una página parecía un bot.
+        return recent / window
 
     def unique_paths(self) -> int:
         """Return the number of distinct paths this IP has touched.
@@ -363,7 +370,8 @@ class ActiveAgent:
         ip: str,
         port: int,
         path: str,
-        source: str = "shield"   # "shield" | "mine" | "network"
+        source: str = "shield",  # "shield" | "mine" | "network"
+        count_path: bool = True
     ) -> Optional[DetectionEvent]:
         """
         Registra un evento de comportamiento y evalúa si hay patrón anómalo.
@@ -371,7 +379,7 @@ class ActiveAgent:
         """
         t0      = time.monotonic()
         profile = self._get_profile(ip)
-        profile.add_event(source, path, port)
+        profile.add_event(source, path, port, count_path)
         self._event_times.append((t0, ip))
 
         # Evaluar patrones en orden de severidad
@@ -383,6 +391,15 @@ class ActiveAgent:
         )
 
         return detection
+
+    async def register_failed_path(
+        self, ip: str, path: str
+    ) -> Optional[DetectionEvent]:
+        """A path that answered 4xx: exploration evidence, not a new request."""
+        t0      = time.monotonic()
+        profile = self._get_profile(ip)
+        profile.add_path(path)
+        return await self._check_recon(profile, t0)
 
     async def _check_recon(
         self, profile: IPProfile, t0: float
@@ -718,7 +735,8 @@ class AegisDetector:
         await self._register_active_event(ip=probe_event.source_ip, port=probe_event.target_port,
                                           path=str(probe_event.target_port), source="shield")
 
-    async def register_network_event(self, ip: str, port: int, path: str = ""):
+    async def register_network_event(self, ip: str, port: int, path: str = "",
+                                     count_path: bool = True):
         """Register a raw network event from network-level monitoring.
 
         Args:
@@ -726,9 +744,20 @@ class AegisDetector:
             port: Destination port that was contacted.
             path: Optional URL path or resource identifier.
         """
-        await self._register_active_event(ip=ip, port=port, path=path)
+        await self._register_active_event(ip=ip, port=port, path=path,
+                                          count_path=count_path)
 
-    async def _register_active_event(self, **event):
+    async def register_response(self, ip: str, port: int, path: str, status: int):
+        """Count a proxied path as exploration only when it failed with 4xx."""
+        if not 400 <= status < 500:
+            return
+        # Los navegadores piden estos iconos solos, existan o no.
+        if path == "/favicon.ico" or path.startswith("/apple-touch-icon"):
+            return
+        await self._register_active_event(
+            self._active.register_failed_path, ip=ip, path=path)
+
+    async def _register_active_event(self, handler=None, **event):
         if self._event_semaphore.locked():
             self._total_events_discarded += 1
             return
@@ -736,7 +765,7 @@ class AegisDetector:
         token = self._deferred_evidence.set(evidence)
         try:
             async with self._event_semaphore:
-                await self._active.register_event(**event)
+                await (handler or self._active.register_event)(**event)
         finally:
             self._deferred_evidence.reset(token)
         # Disk acknowledgement must not hold a detector admission slot.

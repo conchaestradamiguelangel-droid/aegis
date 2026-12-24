@@ -1004,6 +1004,7 @@ class AegisSystem:
             target_url  = target_url,
             listen_port = listen_port,
             on_request  = self.detector.register_network_event,
+            on_response = self.detector.register_response,
         )
         self._mace_connector = MaceConnector(
             proxy       = self._mace_proxy,

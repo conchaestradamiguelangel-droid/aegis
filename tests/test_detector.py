@@ -254,8 +254,8 @@ async def t_activo_deteccion_automatizacion():
     async def cb(d): received.append(d)
     agent = ActiveAgent(on_detection=cb)
     agent.AUTOMATION_RPS_THRESHOLD = 3.0
-    # Enviar 10 eventos en ráfaga rápida
-    for i in range(10):
+    # 20 eventos en ráfaga: 4 req/s sobre la ventana de 5s (umbral 3)
+    for i in range(20):
         await agent.register_event(IP_A, 8080, f"/path{i}")
     automated = [d for d in received if d.detection_type == DetectionType.AUTOMATED]
     assert len(automated) >= 1
