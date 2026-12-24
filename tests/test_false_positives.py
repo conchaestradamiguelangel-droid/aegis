@@ -18,6 +18,8 @@ EXISTING = set(PAGE) | {"/", "/mace/chat", "/health"}
 
 
 async def _upstream(request):
+    if request.path.startswith("/private/"):
+        return web.Response(status=401)
     return web.Response(text="ok", status=200 if request.path in EXISTING else 404)
 
 
@@ -96,6 +98,14 @@ def test_two_broken_links_are_tolerated():
     async def scenario(hit, blocked):
         for path in PAGE + ["/mace/old", "/mace/typo"]:
             await hit(path)
+        assert not blocked()
+    _run(scenario)
+
+
+def test_password_prompt_on_several_resources_is_not_recon():
+    async def scenario(hit, blocked):
+        for path in ["/private/", "/private/app.js", "/private/manifest.json", "/private/icon.svg"]:
+            assert await hit(path) == 401
         assert not blocked()
     _run(scenario)
 

@@ -749,7 +749,9 @@ class AegisDetector:
 
     async def register_response(self, ip: str, port: int, path: str, status: int):
         """Count a proxied path as exploration only when it failed with 4xx."""
-        if not 400 <= status < 500:
+        # 401 es la petición de contraseña, no una exploración: un navegador la
+        # recibe en varios recursos antes de que el usuario entre.
+        if not 400 <= status < 500 or status == 401:
             return
         # Los navegadores piden estos iconos solos, existan o no.
         if path == "/favicon.ico" or path.startswith("/apple-touch-icon"):
