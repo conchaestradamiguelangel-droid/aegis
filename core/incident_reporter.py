@@ -15,6 +15,7 @@ DESTINOS:
 """
 
 import asyncio
+import html
 import json
 import logging
 import secrets
@@ -273,15 +274,15 @@ class IncidentReporter:
             return ""
         rows = ""
         for e in enrichments:
-            ip = e.get("ip", "")
+            ip = html.escape(str(e.get("ip", "")))  # third-party data goes into HTML
             if not e.get("enriched"):
-                reason = e.get("reason", "---")
+                reason = html.escape(str(e.get("reason", "---")))
                 rows += "<tr><td>" + ip + "</td><td colspan='5' style='color:#556;font-style:italic'>" + reason + "</td></tr>"
                 continue
             score = e.get("abuse_confidence_score", 0)
             color = "#ef4444" if score >= 75 else "#f59e0b" if score >= 25 else "#22c55e"
-            country = e.get("country_code") or "?"
-            isp = (e.get("isp", "") or "---")[:40]
+            country = html.escape(str(e.get("country_code") or "?"))
+            isp = html.escape(str(e.get("isp", "") or "---")[:40])
             reports = e.get("total_reports", 0)
             tor_flag = " TOR" if e.get("is_tor") else ""
             link = "<a href='https://www.abuseipdb.com/check/" + ip + "' target='_blank' style='color:#94a3b8'>" + ip + "</a>"

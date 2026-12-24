@@ -13,6 +13,7 @@ with bait, bans whoever took it, and notices if the fake credential ever comes b
 
 - **Decoys** on paths no legitimate visitor asks for (`/.env`, `/.git/config`...): the first hit bans
   the IP. PHP, ASP, JSP and WordPress paths only count when your own app answers 404 to them.
+  A request another website made the visitor's browser send is refused without banning them.
 - **Bait credential**, random per installation: `.env` and VCS decoys hand it out. If anyone
   sends it back, from any IP, you know it was stolen from the decoy.
 - **A few high-precision signatures** (SQLi, XSS, traversal, command injection, Log4Shell, SSRF).
@@ -71,8 +72,10 @@ RestartSec=5
 | Variable | What it does | Default |
 |---|---|---|
 | `AEGIS_TARGET` | Web service to protect (same as `--target`) | none |
-| `AEGIS_GUARD_MODE` | `block`, `monitor` (log only) or `off` | `block` |
+| `AEGIS_GUARD_MODE` | Decoys and signatures: `block`, `monitor` (log only) or `off`. Behaviour thresholds block in any mode | `block` |
 | `AEGIS_MAX_BODY_MB` | Largest request body accepted (held in memory) | `16` |
+| `AEGIS_UPSTREAM_TIMEOUT` | Seconds your app may stay silent before the connection is dropped | `120` |
+| `AEGIS_BAN_CROSS_SITE` | `1` to ban on cross-site requests too | off |
 | `AEGIS_ALLOW_IPS` | IP addresses (exact, comma separated) that are never inspected or banned | none |
 | `AEGIS_TRUSTED_PROXIES` | Proxies whose `X-Forwarded-For` is believed | none |
 | `AEGIS_SITES` | Extra sites on local ports, `8090=http://127.0.0.1:8480,...` | none |
@@ -82,6 +85,10 @@ RestartSec=5
 | `WEBHOOK_URL` | POST incidents as JSON (Discord, Slack, generic) | off |
 | `SYSLOG_HOST`, `SYSLOG_PORT` | Export incidents over syslog (RFC 5424, UDP) | off |
 | `ABUSEIPDB_API_KEY` | Enrich addresses with AbuseIPDB | off |
+
+**What alerts you:** a bait credential being used, and behaviour detections. A decoy hit or a blocked
+signature is banned or rejected silently and only shows in the log: on the open internet they happen
+all day.
 
 The status API (`/health`, `/status`, `/incidents`, `/metrics`) listens on `127.0.0.1:8081` only.
 
@@ -99,7 +106,8 @@ the same address.
 - **Not built for high traffic.** One Python process. WebSocket upgrades are not forwarded.
 - **Behaviour detection does not stop the request that triggers it**: that runs in the background,
   so the next requests from that address are the ones blocked. Decoys and signatures are checked
-  before forwarding.
+  before forwarding, except PHP and WordPress paths, which your app gets first.
+- **IPv6 addresses are banned one at a time**, so someone who owns a whole range can move on.
 - **Not post-quantum protection of your traffic** (see below).
 
 No third party has audited it. There is a reproducible [benchmark](bench/README.md): on third-party

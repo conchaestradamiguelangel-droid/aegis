@@ -18,6 +18,7 @@ import json
 import logging
 import time
 import urllib.request
+from urllib.parse import urlsplit
 from dataclasses import dataclass
 from typing import Optional
 
@@ -33,6 +34,17 @@ class WebhookConfig:
     retry_backoff_s: float = 1.0
 
 
+def _shape(url: str, payload: dict) -> dict:
+    """Slack rejects a body without `text` and Discord one without `content`."""
+    host = urlsplit(url).hostname or ""
+    if host not in ("hooks.slack.com", "discord.com", "discordapp.com"):
+        return payload  # generic receivers get every field
+    summary = " | ".join(f"{key}: {value}" for key, value in payload.items() if value not in (None, "", []))
+    if host == "hooks.slack.com":
+        return {"text": summary}
+    return {"content": summary[:2000], "allowed_mentions": {"parse": []}}
+
+
 class WebhookAlerter:
     """Capa 7 (forensic) → webhook externo, apagada por defecto (WEBHOOK_URL vacío)."""
 
@@ -44,7 +56,7 @@ class WebhookAlerter:
         if not self._cfg.enabled or not self._cfg.url:
             return False
 
-        data = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        data = json.dumps(_shape(self._cfg.url, payload), ensure_ascii=False, default=str).encode("utf-8")
         attempts = max(1, self._cfg.max_retries + 1)
 
         for attempt in range(attempts):
@@ -52,7 +64,7 @@ class WebhookAlerter:
                 req = urllib.request.Request(
                     self._cfg.url,
                     data=data,
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "User-Agent": "AEGIS-webhook/1.0"},
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=self._cfg.timeout_s) as resp:

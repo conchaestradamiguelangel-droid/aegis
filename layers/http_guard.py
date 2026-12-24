@@ -42,7 +42,7 @@ def _rx(pattern: str):
 
 # Matched against the decoded path only.
 DECOY_PATHS = (
-    ("env_file",      _rx(r"/\.env([.\-_][\w\-]+)?/?$")),
+    ("env_file",      _rx(r"/\.env([.\-_][\w\-]+)?(~|;[^/]*|\s+)?/?$")),
     ("vcs_dir",       _rx(r"/\.(git|svn|hg)(/|$)")),
     ("cloud_secrets", _rx(r"/\.(aws|ssh|kube|docker)(/|$)|/id_rsa(\.pub)?$|/\.htpasswd$")),
     ("wordpress",     _rx(r"/(wp-login|wp-config|xmlrpc)\.php|/wp-(admin|includes|content)(/|$)")),

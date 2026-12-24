@@ -327,6 +327,9 @@ class MaceProxy:
         "transfer-encoding", "upgrade",
     }
 
+    # Only a trusted proxy in front of us may say these; from anyone else they are dropped
+    CLIENT_CLAIMS = {"forwarded", "x-forwarded-host", "x-forwarded-port", "x-forwarded-proto"}
+
     def __init__(
         self,
         target_url:   str      = "http://localhost:8000",
@@ -334,7 +337,7 @@ class MaceProxy:
         listen_port:  int      = 8080,
         on_request:   Optional[Callable] = None,
         blocklist:    Optional[Blocklist] = None,
-        timeout_s:    float    = 30.0,
+        timeout_s:    Optional[float] = None,
         trusted_proxies: Optional[str] = None,
         on_response:  Optional[Callable] = None,
         guard=None,
@@ -352,7 +355,11 @@ class MaceProxy:
         self._guard_mode  = (guard_mode or os.environ.get("AEGIS_GUARD_MODE", "block")).lower()
         self._guard_hits: dict = {}
         self._served_stacks: set = set()  # reglas que la web atiende de verdad
-        self._timeout     = aiohttp.ClientTimeout(total=timeout_s)
+        # Seconds of silence, not total duration: streams and large downloads can run longer
+        silence = timeout_s or float(os.environ.get("AEGIS_UPSTREAM_TIMEOUT", "120"))
+        self._timeout     = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=silence)
+        self._ban_cross_site = os.environ.get("AEGIS_BAN_CROSS_SITE", "0") == "1"
+        self._buffered    = 0  # bytes of large request bodies held in memory right now
         self._stats       = ProxyStats()
 
         # X-Forwarded-For solo se confía si el peer TCP está en esta lista.
@@ -387,7 +394,7 @@ class MaceProxy:
         self._session = aiohttp.ClientSession(
             timeout=self._timeout, auto_decompress=False,
             max_line_size=_MAX_HEADER, max_field_size=_MAX_HEADER,
-            cookie_jar=aiohttp.DummyCookieJar())
+            cookie_jar=aiohttp.DummyCookieJar(), connector=aiohttp.TCPConnector(limit=1000))
 
         app = web.Application(client_max_size=_MAX_BODY)
         app.router.add_route("*", "/{path_info:.*}", self._handle)
@@ -493,6 +500,26 @@ class MaceProxy:
         if not request.raw_path.startswith("/"):
             return web.Response(status=400)
 
+        # Bodies are held in memory to be inspected: cap what large ones add up to
+        size = request.content_length
+        if size is None:
+            size = _MAX_BODY if request.body_exists else 0
+        if size <= 1024 * 1024:
+            return await self._serve(request, client_ip, path, method)
+        if self._buffered + size > 16 * _MAX_BODY:
+            return web.Response(status=503, headers={"Retry-After": "5"})
+        self._buffered += size
+        try:
+            return await self._serve(request, client_ip, path, method)
+        finally:
+            self._buffered -= size
+
+    def _is_cross_site(self, request: web.Request) -> bool:
+        """A page on another site made this browser send the request (fetch metadata)."""
+        return (not self._ban_cross_site
+                and request.headers.get("Sec-Fetch-Site", "").lower() == "cross-site")
+
+    async def _serve(self, request, client_ip, path, method) -> web.StreamResponse:
         # 1b. Inspección en línea: señuelos, señuelo robado y firmas de ataque
         stack = None  # señuelo que depende de la tecnología: decide la respuesta de la web
         if self._guard and self._guard_mode != "off":
@@ -505,7 +532,7 @@ class MaceProxy:
                     return rejected
 
         # 2. Inspección en background — fire-and-forget, sin latencia añadida
-        watched = client_ip not in LOOPBACK_WHITELIST
+        watched = client_ip not in LOOPBACK_WHITELIST and not self._is_cross_site(request)
         if self._on_request and watched:
             asyncio.create_task(
                 self._inspect(client_ip, self._listen_port, path, method)
@@ -541,7 +568,11 @@ class MaceProxy:
         if self._guard_mode != "block":
             return None
         self._stats.requests_blocked += 1
-        if self._on_guard:
+        # Refuse a cross-site request but do not ban: otherwise any web page could get its
+        # readers banned here with <img src="https://your-site/.env">
+        innocent = self._is_cross_site(request) and not (
+            verdict.kind == "honeytoken" and verdict.where == "header")
+        if self._on_guard and not innocent:
             try:
                 await self._on_guard(ip=client_ip, verdict=verdict,
                                      method=request.method, path=request.path)
@@ -575,22 +606,26 @@ class MaceProxy:
 
     async def _forward(
         self, request: web.Request, client_ip: str
-    ) -> web.Response:
-        """Reenvía la petición a MACE y devuelve su respuesta."""
+    ) -> web.StreamResponse:
+        """Reenvía la petición a MACE y devuelve su respuesta según va llegando."""
         # Tal cual llegó: decodificar la ruta cambiaría lo que recibe MACE
         # (un %3F pasaba a ser el inicio de la query).
         target_url = URL(f"{self._target}{request.raw_path}", encoded=True)
 
-        # Filtrar hop-by-hop headers
-        headers = {
-            k: v for k, v in request.headers.items()
+        # CIMultiDict: with a dict, a client's "x-forwarded-for" travelled next to ours.
+        trusted = _peer_is_trusted(request.remote or "", self._trusted_proxies)
+        headers = CIMultiDict(
+            (k, v) for k, v in request.headers.items()
             if k.lower() not in self.HOP_BY_HOP
-        }
+            and (trusted or k.lower() not in self.CLIENT_CLAIMS)
+        )
         headers["X-Forwarded-For"]   = client_ip
-        if not _peer_is_trusted(request.remote or "", self._trusted_proxies):
+        headers["X-Real-IP"]         = client_ip
+        if not trusted:
             headers["X-Forwarded-Proto"] = "http"
         headers["X-Forwarded-By"]    = "AEGIS-MaceProxy"
 
+        response = None
         try:
             body = await request.read()
             async with self._session.request(
@@ -600,47 +635,42 @@ class MaceProxy:
                 data    = body,
                 allow_redirects = False,
             ) as resp:
-                resp_body = await resp.read()
-                self._stats.requests_forwarded += 1
-                self._stats.bytes_forwarded    += len(resp_body)
-
                 # Filtrar hop-by-hop en la respuesta
                 # CIMultiDict: un dict perdía todos los Set-Cookie menos uno.
                 resp_headers = CIMultiDict(
                     (k, v) for k, v in resp.headers.items()
                     if k.lower() not in self.HOP_BY_HOP
                 )
-
+                response = web.StreamResponse(
+                    status=resp.status, reason=resp.reason, headers=resp_headers)
+                await response.prepare(request)
+                async for chunk in resp.content.iter_any():
+                    await response.write(chunk)
+                    self._stats.bytes_forwarded += len(chunk)
+                await response.write_eof()
+                self._stats.requests_forwarded += 1
                 logger.debug(
                     f"[PROXY] → {request.method} {request.path} "
-                    f"ip={client_ip} status={resp.status} "
-                    f"bytes={len(resp_body)}"
+                    f"ip={client_ip} status={resp.status}"
                 )
-                return web.Response(
-                    body    = resp_body,
-                    status  = resp.status,
-                    headers = resp_headers,
-                )
+                return response
 
-        except aiohttp.ClientConnectorError:
-            self._stats.errors += 1
-            logger.error(
-                f"[PROXY] MACE no responde en {self._target} — "
-                f"¿está arrancado?"
-            )
-            return web.Response(
-                body   = b'{"error": "upstream_unavailable"}',
-                status = 502,
-                content_type = "application/json",
-            )
         except Exception as e:
             self._stats.errors += 1
-            logger.error(f"[PROXY] Error reenviando: {e}")
-            return web.Response(
-                body   = b'{"error": "proxy_error"}',
-                status = 500,
-                content_type = "application/json",
-            )
+            logger.error(f"[PROXY] Error reenviando: {type(e).__name__} {e}")
+            if response is not None and response.prepared:
+                # Headers are gone: cut the connection so the client sees it incomplete
+                response.force_close()
+                if request.transport is not None:
+                    request.transport.close()
+                return response
+            if isinstance(e, aiohttp.ClientConnectorError):
+                status, error = 502, b'{"error": "upstream_unavailable"}'
+            elif isinstance(e, asyncio.TimeoutError):
+                status, error = 504, b'{"error": "upstream_timeout"}'
+            else:
+                status, error = 500, b'{"error": "proxy_error"}'
+            return web.Response(body=error, status=status, content_type="application/json")
 
     # ── Utilidades ────────────────────────────────────────────────────────────
 
