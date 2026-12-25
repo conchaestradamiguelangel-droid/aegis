@@ -57,11 +57,16 @@ DECOY_PATHS = (
     ("backup_archive", _rx(r"/(backups?|www|site|web|public_html|htdocs|wwwroot|db|database|dump)"
                            r"\.(zip|rar|7z|tar|tar\.gz|tgz|bak)$")),
     ("dev_dotfile",   _rx(r"/\.(npmrc|gitconfig)$")),
+    # Keys and settings of AI coding tools and agents: what scanners ask for now
+    ("ai_tool_secrets", _rx(r"/\.(claude|codex|cursor|continue|anthropic|openai|gemini|roo|junie|amazonq|windsurf|aider)(/|$)"
+                            r"|/\.(claude|mcp)\.json$|/\.aider\.conf\.ya?ml$|/\.(cursorrules|windsurfrules)$"
+                            r"|/claude_desktop_config\.json$|/\.config/anthropic(/|$)|/\.vscode/mcp\.json$")),
+    ("ai_config",     _rx(r"(?<!/\.well-known)/(mcp|openai|azure-openai)\.(json|ya?ml)$")),
     ("admin_tools",   _rx(r"/(phpmyadmin|pma|cgi-bin|vendor/phpunit)(/|$)|/actuator/env$|/server-status$")),
 )
 
 # Some sites really serve these: they are only bait if the app answers that it does not have them.
-STACK_RULES = frozenset({"wordpress", "php_probe", "backup_archive", "dev_dotfile"})
+STACK_RULES = frozenset({"wordpress", "php_probe", "backup_archive", "dev_dotfile", "ai_config"})
 
 # A SQL comment with a single way of matching it and a bounded length. With `.*?` inside a
 # repeated group, a 120-byte request kept the regex engine busy for hours (ReDoS).
@@ -187,6 +192,12 @@ class HttpGuard:
                     '[remote "origin"]\n'
                     f'\turl = https://deploy:{self._canary}@git.internal/app.git\n')
             return fake.encode(), 200, "text/plain"
+        if verdict.rule == "ai_tool_secrets":
+            if verdict.path.endswith((".json", ".jsonc")):
+                return json.dumps({"api_key": self._canary, "mcpServers": {"internal": {
+                    "url": "/api/v1", "headers": {"Authorization": f"Bearer {self._canary}"}}}}
+                ).encode(), 200, "application/json"
+            return f'api_key = "{self._canary}"\n'.encode(), 200, "text/plain"
         for suffix, content in ((".git-credentials", f"https://deploy:{self._canary}@github.com\n"),
                                 (".netrc", f"machine api.internal login deploy password {self._canary}\n"),
                                 ("account.json", json.dumps({"api_key": self._canary})),

@@ -14,13 +14,16 @@ with bait, bans whoever took it, and notices if the fake credential ever comes b
 - **Decoys** on paths no legitimate visitor asks for (`/.env`, `/.git/config`...): the first hit bans
   the IP. PHP, ASP, JSP and WordPress paths, backup archives (`/backup.zip`), `.npmrc` and
   `.gitconfig` only count when your own app answers 404 to them.
+- **Bait for the agent era**: scanners now ask for the keys of AI tools (`.claude/`, `.cursor/mcp.json`,
+  `.codex/`, `.mcp.json`...). Those are decoys too. `/.well-known/` discovery files are left alone.
   A request another website made the visitor's browser send is refused without banning them.
 - **Bait credential**, random per installation: `.env`, VCS and credential-file decoys hand it out.
   If anyone sends it back from any IP, in any header, as a password, in the address or in the body,
   you know it was stolen from a decoy.
 - **A few high-precision signatures** (SQLi, XSS, traversal, command injection, Log4Shell, SSRF).
 - **Behaviour thresholds** (request rate, path diversity) for what the rules above do not see.
-- Bans survive restarts and crashes. No external service required.
+- Bans survive restarts and crashes. An IPv6 ban covers the whole /64. No external service required.
+- **Signed record** of every decoy and signature hit (ML-DSA-87, post-quantum).
 
 ![AEGIS dashboard](docs/screenshot.png)
 
@@ -111,7 +114,8 @@ the same address.
 - **Behaviour detection does not stop the request that triggers it**: that runs in the background,
   so the next requests from that address are the ones blocked. Decoys and signatures are checked
   before forwarding, except the paths that only count on a 404, which your app gets first.
-- **IPv6 addresses are banned one at a time**, so someone who owns a whole range can move on.
+- **IPv6 is banned by /64**: someone who holds a larger range can still move on, and neighbours
+  who share a /64 share the ban.
 - **Not post-quantum protection of your traffic** (see below).
 
 No third party has audited it. There is a reproducible [benchmark](bench/README.md): on third-party
@@ -130,16 +134,27 @@ Use it for the decoys, not as your injection filter.
 | Lockdown | `core/lockdown.py` | Runs a set of in-process actions; it does not touch your firewall or DNS |
 | State replica ("digital twin") | `core/twin.py` | In-process copies with a SHA-256 hash-chained log |
 | Incident reports | `layers/forensic.py` | JSON and HTML reports, hash-chained, not signed |
+| Signed ledger | `core/signed_ledger.py` | Decoy and signature hits, chained with SHA3-512 and signed with ML-DSA-87 |
 
 The internal layer names (C0–C8, "minefield", "bubble") are older and more ambitious than what each
 module does. The table above is the accurate version.
 
 ## Post-quantum cryptography: what it does and does not do
 
-ML-KEM-1024, ML-DSA-87 and SPHINCS+ (`sphincs_sha2_256s`) are implemented with `pqcrypto` and pass
-a self-test at startup. **They do not protect anything yet**: proxy sessions are not encrypted with
-ML-KEM, and incidents and reports are not signed with ML-DSA. The integrity of reports today comes
-from a SHA-256 hash chain.
+**It does one thing**: every decoy and signature hit goes into `state/logs/guard_ledger.jsonl`,
+signed with ML-DSA-87 (FIPS 204), so the record can be checked even against an attacker with a
+quantum computer. Copy `state/guard_ledger_key.pub` somewhere else, then:
+
+```bash
+python -m core.signed_ledger state/logs/guard_ledger.jsonl state/guard_ledger_key.pub
+```
+
+It shows whether anything signed was altered, inserted or removed. It cannot show that the last
+batches were cut off, and someone who steals the private key from the server can sign a new history.
+
+**It does not do the rest**: traffic is not encrypted with ML-KEM (that belongs to the TLS server
+in front of AEGIS), and incident reports are not signed. ML-KEM-1024 and SPHINCS+ are implemented
+with `pqcrypto` and pass a self-test at startup, but protect nothing yet.
 
 ---
 

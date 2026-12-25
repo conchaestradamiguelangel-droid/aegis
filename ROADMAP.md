@@ -40,8 +40,18 @@ Open for contributors:
 
 - [x] Public, reproducible benchmark: attack and benign traffic, detection, false positives, latency
 - [ ] Decoy sets that vary per installation
-- [ ] Decoy hits signed with ML-DSA-87 so a third party can verify them
+- [x] Decoy hits signed with ML-DSA-87 so a third party can verify them
 - [ ] Wire in or remove the four unused modules
+
+---
+
+## Next — agents and quantum computers
+
+- [x] Decoys for the keys of AI tools and agents
+- [x] One ban per IPv6 /64
+- [ ] Hybrid post-quantum key exchange (X25519MLKEM768) in the TLS server in front
+- [ ] Spot one campaign spread over many addresses
+- [ ] Anchor the head of the signed ledger outside the server
 
 ---
 

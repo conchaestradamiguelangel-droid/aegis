@@ -1,6 +1,6 @@
 # Security Policy
 
-AEGIS is an autonomous post-quantum cyber-defense system deployed in production.
+AEGIS is a reverse proxy with decoys and inline blocking, deployed in production.
 This document outlines how to report security vulnerabilities and what to expect.
 
 ## Supported Versions

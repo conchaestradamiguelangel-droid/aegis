@@ -75,7 +75,7 @@ def test_enlil_bridge_e2e():
         pytest.fail("test_enlil_bridge_e2e.py falló: " + (result.stdout or "")[-3000:])
 
 
-@pytest.mark.parametrize("module", ["test_http_guard.py", "test_false_positives.py", "test_redos.py", "test_proxy_security.py"])
+@pytest.mark.parametrize("module", ["test_http_guard.py", "test_false_positives.py", "test_redos.py", "test_proxy_security.py", "test_agent_era.py"])
 def test_pytest_module(module):
     """Guardián en línea y falsos positivos (ficheros escritos como tests de pytest)."""
     result = subprocess.run(

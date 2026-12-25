@@ -179,9 +179,23 @@ class Blocklist:
         self._total_blocked = 0
         self._order_counter = 0
 
+    @staticmethod
+    def key(ip: str) -> str:
+        """One visitor usually holds a whole IPv6 /64: ban that, not one of its 2^64 addresses."""
+        if ":" not in ip or "/" in ip:
+            return ip
+        try:
+            address = ipaddress.ip_address(ip.split("%")[0])
+        except ValueError:
+            return ip
+        if address.ipv4_mapped:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.ip_network((address, 64), strict=False))
+
     def block(self, ip: str, ttl_s: int = None):
         if ip in LOOPBACK_WHITELIST:
             return
+        ip = self.key(ip)
         ttl = ttl_s if ttl_s is not None else self._default_ttl_s
         if ttl <= 0:
             self._blocked.pop(ip, None)
@@ -213,11 +227,12 @@ class Blocklist:
             del self._blocked[oldest_ip]
 
     def unblock(self, ip: str):
-        self._blocked.pop(ip, None)
+        self._blocked.pop(self.key(ip), None)
 
     def is_blocked(self, ip: str) -> bool:
         if ip in LOOPBACK_WHITELIST:
             return False
+        ip = self.key(ip)
         entry = self._blocked.get(ip)
         if entry is None:
             return False

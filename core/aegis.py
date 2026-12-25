@@ -681,6 +681,9 @@ class AegisSystem:
 
     async def _on_guard_verdict(self, ip: str, verdict, method: str, path: str):
         """Bloquea en el proxy; el señuelo robado además activa la cadena completa."""
+        if self._ledger:
+            self._ledger.record(ip=ip, kind=verdict.kind, rule=verdict.rule,
+                                method=method[:16], path=path[:200])
         await self._mace_connector.on_guard(ip, verdict, method, path)
         if verdict.kind == "honeytoken":
             await self.minefield.touch_credential(
@@ -1007,6 +1010,16 @@ class AegisSystem:
         from integrations.mace_proxy     import MaceProxy
         from integrations.mace_connector import MaceConnector
         from layers.http_guard           import HttpGuard, load_canary
+
+        # Libro firmado (ML-DSA-87) de lo que atrapa la inspección en línea
+        try:
+            from core.signed_ledger import SignedLedger
+            state = str(self._persistence._state_dir)
+            self._ledger = SignedLedger(os.path.join(state, "logs", "guard_ledger.jsonl"),
+                                        os.path.join(state, "guard_ledger_key"))
+        except Exception as error:
+            logger.warning(f"[LEDGER] Sin libro firmado: {type(error).__name__}")
+            self._ledger = None
 
         # Crear proxy y conector
         guard = HttpGuard(load_canary(os.path.join(str(self._persistence._state_dir), "canary_token")))

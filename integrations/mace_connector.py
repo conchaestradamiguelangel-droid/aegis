@@ -145,9 +145,10 @@ class MaceConnector:
         reason = f"GUARD:{verdict.kind}:{verdict.rule}"
         if verdict.kind == "signature":
             now = time.monotonic()
-            last = self._strikes.pop(ip, None)
+            source = Blocklist.key(ip)  # a second address of the same IPv6 /64 is the same source
+            last = self._strikes.pop(source, None)
             if last is None or now - last > self.STRIKE_WINDOW_S:
-                self._strikes[ip] = now
+                self._strikes[source] = now
                 while len(self._strikes) > self.MAX_STRIKE_IPS:
                     self._strikes.pop(next(iter(self._strikes)))
                 return
