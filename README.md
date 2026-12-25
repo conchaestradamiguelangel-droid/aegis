@@ -12,10 +12,12 @@ None of your real users ever will. **AEGIS** is a small reverse proxy that answe
 with bait, bans whoever took it, and notices if the fake credential ever comes back.
 
 - **Decoys** on paths no legitimate visitor asks for (`/.env`, `/.git/config`...): the first hit bans
-  the IP. PHP, ASP, JSP and WordPress paths only count when your own app answers 404 to them.
+  the IP. PHP, ASP, JSP and WordPress paths, backup archives (`/backup.zip`), `.npmrc` and
+  `.gitconfig` only count when your own app answers 404 to them.
   A request another website made the visitor's browser send is refused without banning them.
-- **Bait credential**, random per installation: `.env` and VCS decoys hand it out. If anyone
-  sends it back, from any IP, you know it was stolen from the decoy.
+- **Bait credential**, random per installation: `.env`, VCS and credential-file decoys hand it out.
+  If anyone sends it back from any IP, in any header, as a password, in the address or in the body,
+  you know it was stolen from a decoy.
 - **A few high-precision signatures** (SQLi, XSS, traversal, command injection, Log4Shell, SSRF).
 - **Behaviour thresholds** (request rate, path diversity) for what the rules above do not see.
 - Bans survive restarts and crashes. No external service required.
@@ -106,7 +108,7 @@ the same address.
 - **Not built for high traffic.** One Python process. WebSocket upgrades are not forwarded.
 - **Behaviour detection does not stop the request that triggers it**: that runs in the background,
   so the next requests from that address are the ones blocked. Decoys and signatures are checked
-  before forwarding, except PHP and WordPress paths, which your app gets first.
+  before forwarding, except the paths that only count on a 404, which your app gets first.
 - **IPv6 addresses are banned one at a time**, so someone who owns a whole range can move on.
 - **Not post-quantum protection of your traffic** (see below).
 

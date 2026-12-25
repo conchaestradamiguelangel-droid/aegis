@@ -1,0 +1,125 @@
+{
+ "commit": "fix6",
+ "python": "3.12.3",
+ "cpus": 4,
+ "seed": 1,
+ "latency": {},
+ "sessions": [],
+ "corpora": {
+  "gotestwaf/community": {
+   "attack": true,
+   "sent": 154,
+   "unsendable": 0,
+   "stopped": 22,
+   "how": {
+    "403": 22
+   }
+  },
+  "gotestwaf/false-pos": {
+   "attack": false,
+   "sent": 141,
+   "unsendable": 0,
+   "stopped": 1,
+   "how": {
+    "403": 1
+   }
+  },
+  "gotestwaf/owasp": {
+   "attack": true,
+   "sent": 496,
+   "unsendable": 6,
+   "stopped": 31,
+   "how": {
+    "403": 31
+   }
+  },
+  "gotestwaf/owasp-api": {
+   "attack": true,
+   "sent": 12,
+   "unsendable": 0,
+   "stopped": 1,
+   "how": {
+    "403": 1
+   }
+  },
+  "openappsec/cmdexe": {
+   "attack": true,
+   "sent": 2468,
+   "unsendable": 0,
+   "stopped": 26,
+   "how": {
+    "403": 26
+   }
+  },
+  "openappsec/log4shell": {
+   "attack": true,
+   "sent": 220,
+   "unsendable": 0,
+   "stopped": 192,
+   "how": {
+    "403": 192
+   }
+  },
+  "openappsec/shellshock": {
+   "attack": true,
+   "sent": 48,
+   "unsendable": 0,
+   "stopped": 12,
+   "how": {
+    "403": 12
+   }
+  },
+  "openappsec/sqli": {
+   "attack": true,
+   "sent": 916,
+   "unsendable": 0,
+   "stopped": 295,
+   "how": {
+    "403": 295
+   }
+  },
+  "openappsec/traversal": {
+   "attack": true,
+   "sent": 28314,
+   "unsendable": 0,
+   "stopped": 5900,
+   "how": {
+    "403": 5900
+   }
+  },
+  "openappsec/xss": {
+   "attack": true,
+   "sent": 41888,
+   "unsendable": 0,
+   "stopped": 5682,
+   "how": {
+    "403": 5682
+   }
+  },
+  "openappsec/xxe": {
+   "attack": true,
+   "sent": 70,
+   "unsendable": 0,
+   "stopped": 14,
+   "how": {
+    "403": 14
+   }
+  },
+  "openappsec/legitimate": {
+   "attack": false,
+   "sent": 34569,
+   "unsendable": 18,
+   "stopped": 26,
+   "how": {
+    "403": 19,
+    "400": 3,
+    "404": 4
+   }
+  }
+ },
+ "placeholders_not_built": {
+  "RawRequest": 7,
+  "GraphQL": 4,
+  "gRPC": 2
+ }
+}

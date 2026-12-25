@@ -1,5 +1,7 @@
 """The proxy in front of a real upstream: streaming, forged headers, cross-site requests."""
 import asyncio
+import base64
+import logging
 import os
 import socket
 import sys
@@ -183,3 +185,52 @@ def test_webhook_body_is_one_slack_and_discord_accept():
     assert "198.51.100.2" in _shape("https://hooks.slack.com/services/T/B/x", incident)["text"]
     assert "CREDENTIAL_THEFT" in _shape("https://discord.com/api/webhooks/1/x", incident)["content"]
     assert _shape("https://siem.example.com/in", incident) == incident
+
+
+def test_bait_key_is_recognised_however_it_comes_back():
+    guard = HttpGuard(CANARY)
+    basic = "Basic " + base64.b64encode(("deploy:" + CANARY).encode()).decode()
+    for headers in ({"Authorization": basic}, {"Private-Token": CANARY}, {"apikey": CANARY}):
+        assert guard.inspect("/api", headers).kind == "honeytoken", list(headers)
+    assert guard.inspect("/api", {"Authorization": "Basic not-base64!!"}) is None
+
+
+def test_credential_files_hand_out_the_bait():
+    guard = HttpGuard(CANARY)
+    for path in ("/.git-credentials", "/.netrc", "/service-account.json", "/gcp-service-account.json",
+                 "/aws-credentials.json", "/app/.Git-Credentials"):
+        verdict = guard.inspect(path)
+        assert verdict and verdict.kind == "decoy", path
+        body, status, _ = guard.decoy_response(verdict)
+        assert status == 200 and CANARY.encode() in body, path
+
+
+def test_archives_a_site_may_offer_are_only_bait_if_it_has_none():
+    guard = HttpGuard(CANARY)
+    for path in ("/backup.zip", "/backups.tar.gz", "/www.zip", "/db.7z", "/.npmrc"):
+        assert guard.inspect(path).rule in ("backup_archive", "dev_dotfile"), path
+    for path in ("/downloads/app-1.2.zip", "/theme.zip", "/photos.tar.gz", "/accounts.json"):
+        assert guard.inspect(path) is None, path
+
+
+def test_garbage_does_not_fill_the_log():
+    records = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    async def scenario(session, base, banned, proxy):
+        reader, writer = await asyncio.open_connection("127.0.0.1", int(base.rsplit(":", 1)[1]))
+        writer.write(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x18\x04")
+        await writer.drain()
+        assert b"400" in await asyncio.wait_for(reader.read(64), 5)
+        writer.close()
+
+    handler = Keep(level=logging.ERROR)
+    logging.getLogger("aiohttp.server").addHandler(handler)
+    try:
+        _run(scenario)
+    finally:
+        logging.getLogger("aiohttp.server").removeHandler(handler)
+    assert records == []

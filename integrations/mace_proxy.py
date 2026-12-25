@@ -29,6 +29,7 @@ from typing import Optional, Callable, Set
 
 import aiohttp
 from aiohttp import web
+from aiohttp.http_exceptions import HttpProcessingError
 from multidict import CIMultiDict
 from yarl import URL
 
@@ -296,6 +297,20 @@ class ProxyStats:
 # ─────────────────────────────────────────────
 # PROXY PRINCIPAL
 # ─────────────────────────────────────────────
+
+class _QuietBadRequests(logging.Filter):
+    """Scanners send garbage all day. aiohttp answers 400; one line is enough, not a traceback."""
+
+    def filter(self, record):
+        error = record.exc_info[1] if record.exc_info else None
+        if not isinstance(error, HttpProcessingError):
+            return True
+        logger.debug(f"[PROXY] Petición mal formada rechazada: {type(error).__name__}")
+        return False
+
+
+logging.getLogger("aiohttp.server").addFilter(_QuietBadRequests())
+
 
 class MaceProxy:
     """

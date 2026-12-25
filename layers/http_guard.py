@@ -15,6 +15,8 @@ This is deliberately a small rule set tuned to avoid false positives. It is
 not a replacement for a full WAF rule set such as OWASP CRS.
 """
 
+import base64
+import binascii
 import json
 import logging
 import os
@@ -34,6 +36,7 @@ class Verdict:
     kind: str    # "decoy" | "honeytoken" | "signature"
     rule: str
     where: str   # "path" | "query" | "header" | "body"
+    path: str = ""  # decoys only: which bait to answer with
 
 
 def _rx(pattern: str):
@@ -44,16 +47,21 @@ def _rx(pattern: str):
 DECOY_PATHS = (
     ("env_file",      _rx(r"/\.env([.\-_][\w\-]+)?(~|;[^/]*|\s+)?/?$")),
     ("vcs_dir",       _rx(r"/\.(git|svn|hg)(/|$)")),
-    ("cloud_secrets", _rx(r"/\.(aws|ssh|kube|docker)(/|$)|/id_rsa(\.pub)?$|/\.htpasswd$")),
+    ("cloud_secrets", _rx(r"/\.(aws|ssh|kube|docker)(/|$)|/id_rsa(\.pub)?$|/\.(htpasswd|git-credentials|netrc|pypirc)$")),
     ("wordpress",     _rx(r"/(wp-login|wp-config|xmlrpc)\.php|/wp-(admin|includes|content)(/|$)")),
     ("php_probe",     _rx(r"\.(php\d?|phtml|aspx?|jsp)(/|$)")),
     ("leaked_files",  _rx(r"/(credentials|secrets)\.(json|ya?ml)$|/docker-compose[\w.\-]*\.ya?ml$"
-                          r"|\.sql(\.gz|\.zip)?$|/_profiler(/|$)")),
+                          r"|\.sql(\.gz|\.zip)?$|/_profiler(/|$)|/(aws|gcp)[\-_]credentials\.json$"
+                          r"|/(gcp-|aws-|firebase-)?service[\-_]?account([\-_]key)?\.json$")),
+    # A site may really offer these, so like the PHP ones they are bait only if it does not
+    ("backup_archive", _rx(r"/(backups?|www|site|web|public_html|htdocs|wwwroot|db|database|dump)"
+                           r"\.(zip|rar|7z|tar|tar\.gz|tgz|bak)$")),
+    ("dev_dotfile",   _rx(r"/\.(npmrc|gitconfig)$")),
     ("admin_tools",   _rx(r"/(phpmyadmin|pma|cgi-bin|vendor/phpunit)(/|$)|/actuator/env$|/server-status$")),
 )
 
-# Real pages on sites built with these technologies: they are only bait if the app lacks them.
-STACK_RULES = frozenset({"wordpress", "php_probe"})
+# Some sites really serve these: they are only bait if the app answers that it does not have them.
+STACK_RULES = frozenset({"wordpress", "php_probe", "backup_archive", "dev_dotfile"})
 
 # A SQL comment with a single way of matching it and a bounded length. With `.*?` inside a
 # repeated group, a 120-byte request kept the regex engine busy for hours (ReDoS).
@@ -93,6 +101,17 @@ def _decode(value: str) -> str:
     return value
 
 
+def _basic_auth(authorization: str) -> str:
+    """The `user:password` inside a Basic Authorization header, or nothing."""
+    scheme, _, encoded = authorization.partition(" ")
+    if scheme.lower() != "basic":
+        return ""
+    try:
+        return base64.b64decode(encoded.strip() + "===").decode("utf-8", "replace")
+    except (ValueError, binascii.Error):
+        return ""
+
+
 def load_canary(path: str) -> str:
     """Return the deployment's bait credential, creating it on first use.
 
@@ -129,9 +148,10 @@ class HttpGuard:
         text = (body or b"")[:MAX_BODY_INSPECT].decode("utf-8", "replace")
 
         # The bait coming back outranks everything else.
-        authorization = headers.get("Authorization", "") + headers.get("X-Api-Key", "")
+        # In any header, and also as a password: `user:key` travels base64 encoded.
+        every_header = "\n".join(str(v) for v in headers.values()) + _basic_auth(headers.get("Authorization", ""))
         for where, value in (("path", path), ("query", query), ("body", text),
-                             ("header", heads + authorization)):
+                             ("header", every_header)):
             if self._canary and self._canary in value:
                 return Verdict("honeytoken", "canary_reuse", where)
 
@@ -139,8 +159,8 @@ class HttpGuard:
         for rule, pattern in self._decoys:
             if pattern.search(path):
                 if rule not in STACK_RULES:
-                    return Verdict("decoy", rule, "path")
-                stack = stack or Verdict("decoy", rule, "path")
+                    return Verdict("decoy", rule, "path", path.lower())
+                stack = stack or Verdict("decoy", rule, "path", path.lower())
 
         parts = (("path", path), ("query", query), ("header", _decode(heads)))
         for where, value in parts:
@@ -167,4 +187,10 @@ class HttpGuard:
                     '[remote "origin"]\n'
                     f'\turl = https://deploy:{self._canary}@git.internal/app.git\n')
             return fake.encode(), 200, "text/plain"
+        for suffix, content in ((".git-credentials", f"https://deploy:{self._canary}@github.com\n"),
+                                (".netrc", f"machine api.internal login deploy password {self._canary}\n"),
+                                ("account.json", json.dumps({"api_key": self._canary})),
+                                ("credentials.json", json.dumps({"api_key": self._canary}))):
+            if verdict.path.endswith(suffix):
+                return content.encode(), 200, "text/plain"
         return json.dumps({"error": "not found"}).encode(), 404, "application/json"
