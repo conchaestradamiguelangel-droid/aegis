@@ -36,8 +36,10 @@ AEGIS_TARGET=http://host.docker.internal:8000 docker compose up -d
 ```
 
 `AEGIS_TARGET` is the web service you want to protect. Visitors go to port `8080`.
-The Docker files are new and have **not yet been verified by an automated build**. If something
-fails, please open an issue.
+On every push, GitHub builds the image, puts it in front of a throwaway web server and checks
+that a normal visit passes, the bait hands out a fake key, the visitor is banned and the ban
+survives a restart. That check uses `docker run`; the `docker compose` command above is not
+covered by it. If something fails, please open an issue.
 
 Try it:
 
